@@ -19,6 +19,7 @@ const app = express();
 app.disable('x-powered-by');
 app.set('etag', false);
 app.set('trust proxy', 1);
+app.use('/api/admin/import', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '20kb' }));
 app.use(express.urlencoded({ extended: true, limit: '20kb' }));
 app.use(cors());
@@ -829,6 +830,68 @@ app.get('/api/cbe/pending', async (req, res) => {
             WHERE ref_no IS NULL AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill') ORDER BY id DESC LIMIT 50`);
         return res.json({ status: 'OK', count: r.rows.length, items: r.rows });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
+});
+
+// ================= ONE-TIME IMPORT FROM THE OLD DATABASE (disabled unless ALLOW_IMPORT=1) =================
+const IMPORT_ON = process.env.ALLOW_IMPORT === '1';
+app.get('/api/admin/import-page', (req, res) => {
+    if (!IMPORT_ON) return res.status(404).json({ status: 'Disabled' });
+    if (!authAdmin(req, res)) return;
+    res.type('html').send(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<body style="font-family:sans-serif;padding:12px;background:#0b1220;color:#eee">
+<h3>Import from old database</h3><p>Paste the JSON from the Neon export query, then tap Import.</p>
+<textarea id="d" style="width:100%;height:240px"></textarea><br>
+<button id="b" style="padding:12px 20px;margin-top:8px">Import</button><pre id="o"></pre>
+<script>
+document.getElementById('b').onclick = async function () {
+  var o = document.getElementById('o'); o.textContent = 'Working...';
+  try {
+    var j = JSON.parse(document.getElementById('d').value.trim());
+    if (j.data) j = j.data;
+    var r = await fetch('/api/admin/import' + location.search, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(j) });
+    o.textContent = JSON.stringify(await r.json(), null, 2);
+  } catch (e) { o.textContent = 'Error: ' + e.message; }
+};
+</script></body>`);
+});
+app.post('/api/admin/import', async (req, res) => {
+    if (!IMPORT_ON) return res.status(404).json({ status: 'Disabled' });
+    if (!authAdmin(req, res)) return;
+    const b = bodyOf(req);
+    const tx = ['tx_type', 'sender_name', 'amount', 'ref_no', 'raw_sms', 'status', 'category', 'balance', 'agent_id',
+        'recipient_account', 'claimed_by', 'claimed_txn_id', 'claimed_at', 'created_at'];
+    const specs = [
+        ['agents', 'agents', ['id', 'name', 'token', 'match_text', 'active', 'created_at']],
+        ['audit', 'agent_daily_audit', ['audit_date', 'agent_id', 'bank', 'total_in', 'total_out', 'atm_out', 'airtime_bill_out', 'tx_count', 'last_balance']],
+        ['cbe', 'cbe_transactions', [...tx, 'v2_code', 'resolve_attempts']],
+        ['telebirr', 'telebirr_transactions', tx]
+    ];
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const out = {};
+        for (const [key, table, cols] of specs) {
+            const rows = Array.isArray(b[key]) ? b[key].slice(0, 3000) : [];
+            let inserted = 0;
+            for (const r of rows) {
+                const cs = cols.filter(c => r[c] !== undefined && r[c] !== null);
+                if (!cs.length) continue;
+                const q = await client.query(
+                    `INSERT INTO ${table} (${cs.join(',')}) VALUES (${cs.map((_, i) => '$' + (i + 1)).join(',')}) ON CONFLICT DO NOTHING`,
+                    cs.map(c => r[c]));
+                inserted += q.rowCount;
+            }
+            out[key] = { received: rows.length, inserted };
+        }
+        await client.query(`SELECT setval(pg_get_serial_sequence('agents','id'), GREATEST((SELECT COALESCE(MAX(id),1) FROM agents),1))`);
+        await client.query('COMMIT');
+        dropAgentCache(); dropRecent();
+        return res.json({ status: 'OK', ...out });
+    } catch (e) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('import failed:', e.message);
+        return res.status(500).json({ status: 'Import_Failed', message: e.message });
+    } finally { client.release(); }
 });
 
 // admin: connection pool + database size (open: /api/health?token=SECRET)
