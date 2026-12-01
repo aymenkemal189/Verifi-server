@@ -354,29 +354,36 @@ function fetchHttps(hostname, path, headers) {
     });
 }
 const CBE_H = {
-    'X-App-ID': 'd1292e42-7400-49de-a2d3-9731caa4c819', 'X-App-Version': '0a01980b-9859-1369-8198-59f403820000',
-    'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'
+    'X-App-ID': process.env.CBE_APP_ID || 'd1292e42-7400-49de-a2d3-9731caa4c819',
+    'X-App-Version': process.env.CBE_APP_VERSION || '0a01980b-9859-1369-8198-59f403820000',
+    'Accept': 'application/json, text/plain, */*', 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+    'Origin': 'https://mbreciept.cbe.com.et', 'Referer': 'https://mbreciept.cbe.com.et/'
 };
+const CBE_API_HOST = process.env.CBE_API_HOST || 'mb.cbe.com.et';
 function cbeTargets(code) {
     const raw = code.replace(/^v2-/i, ''), e = encodeURIComponent;
     return [
-        { name: 'api-v2', host: 'mb.cbe.com.et', path: `/api/v1/transactions/public/transaction-detail/${e('v2-' + raw)}`, headers: CBE_H },
-        { name: 'api-raw', host: 'mb.cbe.com.et', path: `/api/v1/transactions/public/transaction-detail/${e(raw)}`, headers: CBE_H },
+        { name: 'api-v2', host: CBE_API_HOST, path: `/api/v1/transactions/public/transaction-detail/${e('v2-' + raw)}`, headers: CBE_H },
+        { name: 'api-raw', host: CBE_API_HOST, path: `/api/v1/transactions/public/transaction-detail/${e(raw)}`, headers: CBE_H },
         { name: 'receipt', host: 'mbreciept.cbe.com.et', path: `/${e('v2-' + raw)}`, headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,application/json' } }
     ];
+}
+async function probeTarget(t) {
+    try {
+        const r = await fetchHttps(t.host, t.path, t.headers);
+        const m = r.body.match(/\bFT[0-9]{5}[A-Z0-9]{3,10}\b/i);
+        return { name: t.name, status: r.status, ft: m ? m[0].toUpperCase() : null, snippet: r.body.slice(0, 200).replace(/\s+/g, ' ') };
+    } catch (e) { return { name: t.name, status: 0, ft: null, error: e.message }; }
 }
 async function resolveFtNumber(v2, force = false) {
     if (!v2) return null;
     if (ftHit.has(v2)) return ftHit.get(v2);
     const miss = ftMiss.get(v2);
     if (!force && miss && Date.now() - miss < 20000) return null;
-    for (const t of cbeTargets(v2)) {
-        try {
-            const r = await fetchHttps(t.host, t.path, t.headers);
-            const m = r.body.match(/\b(FT[A-Z0-9]{8,15})\b/i);
-            if (m) { const ft = m[1].toUpperCase(); ftHit.set(v2, ft); trimMap(ftHit, 300); ftMiss.delete(v2); return ft; }
-        } catch (_) {}
-    }
+    const res = await Promise.all(cbeTargets(v2).map(probeTarget));
+    const hit = res.find(x => x.ft);
+    if (hit) { ftHit.set(v2, hit.ft); trimMap(ftHit, 300); ftMiss.delete(v2); return hit.ft; }
+    console.error('FT resolve failed', v2, JSON.stringify(res.map(x => [x.name, x.status, x.error || ''])));
     ftMiss.set(v2, Date.now()); trimMap(ftMiss, 300);
     return null;
 }
@@ -398,8 +405,9 @@ async function resolvePending() {
         const { rows } = await pool.query(
             `SELECT id, v2_code FROM cbe_transactions
              WHERE ref_no IS NULL AND v2_code IS NOT NULL AND resolve_attempts < 40
+               AND created_at > NOW() - INTERVAL '3 days'
                AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill')
-             ORDER BY id LIMIT 10`);
+             ORDER BY resolve_attempts ASC, id DESC LIMIT 10`);
         if (!rows.length) return false;
         const failed = [];
         for (const r of rows) {
@@ -535,7 +543,33 @@ async function tryDeposit(inp, expected, by, txn) {
             }
         }
     }
+    if (inp.type === 'ft') {
+        const t2 = await claimPendingByFt(inp.value, expected, by, txn);
+        if (t2) return { tx: t2, bank };
+    }
     return { why: await whyNot(table, col, val, bank, expected), keys: [inp.value, val] };
+}
+// FT given but its SMS row still has no FT: resolve the waiting rows of that amount via CBE, then claim.
+// If CBE is unreachable and ALLOW_AMOUNT_MATCH=on, bind the FT to the ONLY waiting row of that amount (last 60 min).
+const pendingRows = (amount, mins) => pool.query(
+    `SELECT id, v2_code FROM cbe_transactions WHERE ref_no IS NULL AND tx_type='Received' AND status='Unused'
+       AND ABS(amount-$1) < 0.01 AND COALESCE(category,'Received') NOT IN ('ATM/Card','Airtime','Data','Bill')
+       AND created_at > NOW() - ($2 || ' minutes')::interval ORDER BY id DESC LIMIT 5`, [amount, String(mins)]);
+async function claimPendingByFt(ft, expected, by, txn) {
+    const { rows } = await pendingRows(expected, 360);
+    if (!rows.length) return null;
+    for (const r of rows) {
+        const got = r.v2_code ? await resolveFtNumber(r.v2_code, true) : null;
+        if (got) await settleFt(r.id, got, r.v2_code).catch(() => {});
+    }
+    const tx = await claimDeposit('cbe_transactions', 'ref_no', ft, expected, by, txn);
+    if (tx || process.env.ALLOW_AMOUNT_MATCH !== 'on') return tx;
+    const left = (await pendingRows(expected, 60)).rows;
+    if (left.length !== 1) return null;
+    try { await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, left[0].id]); }
+    catch (e) { if (e.code === '23505') return null; throw e; }
+    dropRecent();
+    return claimDeposit('cbe_transactions', 'ref_no', ft, expected, by, txn);
 }
 app.get('/api/verify', async (req, res) => {
     if (!authVerify(req, res)) return;
@@ -822,6 +856,19 @@ app.get('/api/cbe/resolve', async (req, res) => {
         return res.json({ status: await settleFt(r.rows[0].id, ft, normV2(m[0])), ref_no: ft });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
+// why can't the server read the FT?  /api/cbe/debug?token=SECRET&v2=v2-xxxx  (shows CBE's HTTP status per endpoint)
+app.get('/api/cbe/debug', async (req, res) => {
+    if (!authAdmin(req, res)) return;
+    const m = str(req.query.v2).match(/v2-[A-Za-z0-9_-]+/i);
+    if (!m) return res.json({ status: 'Missing_V2' });
+    return res.json({ status: 'OK', results: await Promise.all(cbeTargets(normV2(m[0])).map(probeTarget)) });
+});
+app.get('/api/cbe/retry', async (req, res) => {
+    if (!authAdmin(req, res)) return;
+    await pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '3 days'").catch(() => {});
+    ftMiss.clear(); scheduleResolve(500);
+    return res.json({ status: 'OK' });
+});
 app.get('/api/cbe/pending', async (req, res) => {
     if (!authAdmin(req, res)) return;
     try {
@@ -849,6 +896,7 @@ app.get('/', (req, res) => res.json({ status: 'ok' }));
 if (require.main === module) {
     const PORT = process.env.PORT || 3000;
     ensureSchema()
+        .then(() => pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '3 days'").catch(() => {}))
         .then(() => app.listen(PORT, () => { console.log(`Gateway on port ${PORT}`); scheduleResolve(5000); }))
         .catch((e) => { console.error('Startup schema error:', e); process.exit(1); });
 }
