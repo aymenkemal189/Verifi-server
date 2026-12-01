@@ -847,7 +847,12 @@ document.getElementById('b').onclick = async function () {
   var o = document.getElementById('o'); o.textContent = 'Working...';
   try {
     var j = JSON.parse(document.getElementById('d').value.trim());
-    if (j.data) j = j.data;
+    for (var i = 0; i < 5; i++) {
+      if (typeof j === 'string') j = JSON.parse(j);
+      else if (Array.isArray(j) && j.length === 1) j = j[0];
+      else if (j && j.data !== undefined) j = j.data;
+      else break;
+    }
     var r = await fetch('/api/admin/import' + location.search, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(j) });
     o.textContent = JSON.stringify(await r.json(), null, 2);
   } catch (e) { o.textContent = 'Error: ' + e.message; }
@@ -858,6 +863,8 @@ app.post('/api/admin/import', async (req, res) => {
     if (!IMPORT_ON) return res.status(404).json({ status: 'Disabled' });
     if (!authAdmin(req, res)) return;
     const b = bodyOf(req);
+    if (!['agents', 'audit', 'cbe', 'telebirr'].some(k => Array.isArray(b[k])))
+        return res.status(400).json({ status: 'No_Data', message: 'Unrecognized format: expected {agents, audit, cbe, telebirr}' });
     const tx = ['tx_type', 'sender_name', 'amount', 'ref_no', 'raw_sms', 'status', 'category', 'balance', 'agent_id',
         'recipient_account', 'claimed_by', 'claimed_txn_id', 'claimed_at', 'created_at'];
     const specs = [
