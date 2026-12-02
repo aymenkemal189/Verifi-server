@@ -354,12 +354,10 @@ function fetchHttps(hostname, path, headers) {
     });
 }
 const CBE_H = {
-    'X-App-ID': process.env.CBE_APP_ID || 'd1292e42-7400-49de-a2d3-9731caa4c819',
-    'X-App-Version': process.env.CBE_APP_VERSION || '0a01980b-9859-1369-8198-59f403820000',
-    'Accept': 'application/json, text/plain, */*', 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
-    'Origin': 'https://mbreciept.cbe.com.et', 'Referer': 'https://mbreciept.cbe.com.et/'
+    'X-App-ID': 'd1292e42-7400-49de-a2d3-9731caa4c819', 'X-App-Version': '0a01980b-9859-1369-8198-59f403820000',
+    'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'
 };
-const CBE_API_HOST = process.env.CBE_API_HOST || 'mb.cbe.com.et';
+const CBE_API_HOST = 'mb.cbe.com.et';
 function cbeTargets(code) {
     const raw = code.replace(/^v2-/i, ''), e = encodeURIComponent;
     return [
@@ -371,8 +369,8 @@ function cbeTargets(code) {
 async function probeTarget(t) {
     try {
         const r = await fetchHttps(t.host, t.path, t.headers);
-        const m = r.body.match(/\bFT[0-9]{5}[A-Z0-9]{3,10}\b/i);
-        return { name: t.name, status: r.status, ft: m ? m[0].toUpperCase() : null, snippet: r.body.slice(0, 200).replace(/\s+/g, ' ') };
+        const m = r.body.match(/\b(FT[A-Z0-9]{8,15})\b/i);
+        return { name: t.name, status: r.status, ft: m ? m[1].toUpperCase() : null, snippet: r.body.slice(0, 200).replace(/\s+/g, ' ') };
     } catch (e) { return { name: t.name, status: 0, ft: null, error: e.message }; }
 }
 async function resolveFtNumber(v2, force = false) {
@@ -380,8 +378,9 @@ async function resolveFtNumber(v2, force = false) {
     if (ftHit.has(v2)) return ftHit.get(v2);
     const miss = ftMiss.get(v2);
     if (!force && miss && Date.now() - miss < 20000) return null;
-    const res = await Promise.all(cbeTargets(v2).map(probeTarget));
-    const hit = res.find(x => x.ft);
+    const res = [];
+    let hit = null;
+    for (const t of cbeTargets(v2)) { const x = await probeTarget(t); res.push(x); if (x.ft) { hit = x; break; } }
     if (hit) { ftHit.set(v2, hit.ft); trimMap(ftHit, 300); ftMiss.delete(v2); return hit.ft; }
     console.error('FT resolve failed', v2, JSON.stringify(res.map(x => [x.name, x.status, x.error || ''])));
     ftMiss.set(v2, Date.now()); trimMap(ftMiss, 300);
@@ -878,6 +877,87 @@ app.get('/api/cbe/pending', async (req, res) => {
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
 
+// ================= CBE "FT NOT FOUND" ALERTS (additive: reads DB, only /retry touches resolve_attempts) =================
+const ALERT_BOT = process.env.ALERT_BOT_TOKEN || '', ALERT_CHAT = process.env.ALERT_CHAT_ID || '';
+const ALERT_AFTER_MIN = clamp(parseInt(process.env.ALERT_AFTER_MIN) || 10, 1, 1440);   // alert when FT still missing after N minutes
+const ALERT_EVERY_MIN = clamp(parseInt(process.env.ALERT_EVERY_MIN) || 5, 1, 60);      // how often the checker runs
+const ALERT_WINDOW_DAYS = clamp(parseInt(process.env.ALERT_WINDOW_DAYS) || 3, 1, 30);  // how far back to look
+const alerted = new Set();
+const alertState = { sent: 0, last_run: null, last_sent: null, last_error: null };
+function tgSend(text) {
+    return new Promise((resolve) => {
+        if (!ALERT_BOT || !ALERT_CHAT) return resolve({ ok: false, error: 'ALERT_BOT_TOKEN / ALERT_CHAT_ID not set' });
+        const data = JSON.stringify({ chat_id: ALERT_CHAT, text, disable_web_page_preview: true });
+        const rq = https.request({ hostname: 'api.telegram.org', path: `/bot${ALERT_BOT}/sendMessage`, method: 'POST', timeout: 8000,
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (r) => {
+            let d = '';
+            r.on('data', c => { if (d.length < 20000) d += c; });
+            r.on('end', () => { let j = {}; try { j = JSON.parse(d); } catch (_) {} resolve(j.ok ? { ok: true } : { ok: false, error: j.description || ('HTTP ' + r.statusCode) }); });
+        });
+        rq.on('timeout', () => rq.destroy(new Error('timeout')));
+        rq.on('error', (e) => resolve({ ok: false, error: e.message }));
+        rq.write(data); rq.end();
+    });
+}
+async function stuckFtRows(minutes, days, limit) {
+    const r = await pool.query(
+        `SELECT id, tx_type, amount, sender_name, v2_code, status, resolve_attempts AS attempts, created_at,
+                ROUND(EXTRACT(EPOCH FROM (NOW() - created_at)) / 60) AS age_min
+         FROM cbe_transactions
+         WHERE ref_no IS NULL AND v2_code IS NOT NULL AND created_at < NOW() - ($1 || ' minutes')::interval
+           AND created_at > NOW() - ($2 || ' days')::interval AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill')
+         ORDER BY id DESC LIMIT $3`, [String(minutes), String(days), limit || 50]);
+    return r.rows.map(x => ({ ...x, receipt_link: 'https://mbreciept.cbe.com.et/' + x.v2_code }));
+}
+async function checkStuckFt(force = false) {
+    alertState.last_run = new Date().toISOString();
+    try {
+        const all = await stuckFtRows(ALERT_AFTER_MIN, ALERT_WINDOW_DAYS, 200);
+        const rows = force ? all : all.filter(r => !alerted.has(r.id));
+        if (!rows.length) return { stuck: all.length, alerted_now: 0 };
+        const text = `⚠ CBE FT not found (${rows.length}) - ${ALERT_AFTER_MIN}+ min unresolved\n` +
+            rows.slice(0, 10).map(r => `${r.tx_type} ${r.amount} ETB · ${r.age_min}m · ${r.receipt_link}`).join('\n') +
+            (rows.length > 10 ? `\n... +${rows.length - 10} more` : '');
+        const res = await tgSend(text);
+        if (res.ok) { rows.forEach(r => alerted.add(r.id)); trimMap(alerted, 1000); alertState.sent++; alertState.last_sent = new Date().toISOString(); alertState.last_error = null; }
+        else alertState.last_error = res.error;
+        return { stuck: all.length, alerted_now: res.ok ? rows.length : 0, telegram: res };
+    } catch (e) { console.error('ft alert:', e.message); alertState.last_error = e.message; return { error: e.message }; }
+}
+function startFtAlerts() {
+    if (!ALERT_BOT || !ALERT_CHAT) return;
+    setTimeout(() => checkStuckFt(), 60000);
+    setInterval(() => checkStuckFt(), ALERT_EVERY_MIN * 60 * 1000);
+}
+const alertRoute = (fn, methods = ['get']) => async (req, res) => {
+    if (!authAdmin(req, res)) return;
+    try { return res.json(await fn(req)); } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
+};
+const reg = (path, fn, methods) => (methods || ['get']).forEach(m => app[m](path, alertRoute(fn)));
+// GET /api/alerts?token=SECRET&minutes=5&days=3&limit=50  -> CBE rows whose FT is still missing
+const listAlerts = async (req) => {
+    const rows = await stuckFtRows(clamp(parseInt(req.query.minutes) || 5, 1, 1440), clamp(parseInt(req.query.days) || ALERT_WINDOW_DAYS, 1, 30), clamp(parseInt(req.query.limit) || 50, 1, 200));
+    return { status: 'OK', count: rows.length, items: rows };
+};
+reg('/api/alerts', listAlerts);
+reg('/api/admin/ft-alerts', listAlerts);                       // old path kept
+// GET /api/alerts/config -> settings + checker state (token is never shown)
+reg('/api/alerts/config', async () => ({ status: 'OK', telegram_configured: !!(ALERT_BOT && ALERT_CHAT), chat_id: ALERT_CHAT || null,
+    alert_after_min: ALERT_AFTER_MIN, check_every_min: ALERT_EVERY_MIN, window_days: ALERT_WINDOW_DAYS, already_alerted: alerted.size, ...alertState }));
+// GET|POST /api/alerts/test -> sends a test message to Telegram and tells you if it worked
+reg('/api/alerts/test', async () => ({ status: 'OK', telegram: await tgSend('✅ Alert test from verify-server') }), ['get', 'post']);
+// GET|POST /api/alerts/run?force=1 -> run the check now (force=1 re-sends rows already alerted)
+reg('/api/alerts/run', async (req) => ({ status: 'OK', ...(await checkStuckFt(String(req.query.force) === '1')) }), ['get', 'post']);
+// GET|POST /api/alerts/reset -> forget which rows were alerted (they will be alerted again)
+reg('/api/alerts/reset', async () => { const n = alerted.size; alerted.clear(); return { status: 'OK', cleared: n }; }, ['get', 'post']);
+// GET|POST /api/alerts/retry -> reset retry counter of unresolved rows and run the FT resolver again now
+reg('/api/alerts/retry', async () => {
+    const r = await pool.query(`UPDATE cbe_transactions SET resolve_attempts = 0
+        WHERE ref_no IS NULL AND v2_code IS NOT NULL AND created_at > NOW() - ($1 || ' days')::interval`, [String(ALERT_WINDOW_DAYS)]);
+    alerted.clear(); ftMiss.clear(); scheduleResolve(1000);
+    return { status: 'OK', reset: r.rowCount };
+}, ['get', 'post']);
+
 // admin: connection pool + database size (open: /api/health?token=SECRET)
 app.get('/api/health', async (req, res) => {
     if (!authAdmin(req, res)) return;
@@ -897,7 +977,7 @@ if (require.main === module) {
     const PORT = process.env.PORT || 3000;
     ensureSchema()
         .then(() => pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '3 days'").catch(() => {}))
-        .then(() => app.listen(PORT, () => { console.log(`Gateway on port ${PORT}`); scheduleResolve(5000); }))
+        .then(() => app.listen(PORT, () => { console.log(`Gateway on port ${PORT}`); scheduleResolve(5000); startFtAlerts(); }))
         .catch((e) => { console.error('Startup schema error:', e); process.exit(1); });
 }
 module.exports = { classify, extractAmount, extractBalance, extractTelebirrRef, extractParty, detectCategory, extractV2Code, extractDirectFt, extractRecipientAccount, parseVerifyInput, scoreName, lev };
