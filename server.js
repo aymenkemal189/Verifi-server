@@ -4,6 +4,7 @@ const { Pool } = require('pg');
 const cors = require('cors');
 const https = require('https');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const SECRET_TOKEN = process.env.SECRET_TOKEN;
 if (!SECRET_TOKEN && require.main === module) {
@@ -14,6 +15,9 @@ const VERIFY_TOKEN = process.env.VERIFY_TOKEN || '';
 const RETENTION_DAYS = Math.max(parseInt(process.env.RETENTION_DAYS || '30', 10) || 30, 7);
 // how long /api/verify waits for a late SMS before answering "Pending" (seconds, 0 = off)
 const VERIFY_WAIT = Math.min(Math.max(parseInt(process.env.VERIFY_WAIT_SECONDS || '5', 10) || 0, 0), 20);
+// smart FT-date + unique-amount fallback when CBE receipt API returns 500 (set ALLOW_AMOUNT_MATCH=off to disable)
+const ALLOW_AMOUNT_MATCH = String(process.env.ALLOW_AMOUNT_MATCH || 'on').toLowerCase() !== 'off';
+const AMOUNT_MATCH_HOURS = Math.min(Math.max(parseInt(process.env.AMOUNT_MATCH_HOURS || '48', 10) || 48, 1), 168);
 
 const app = express();
 app.disable('x-powered-by');
@@ -82,6 +86,25 @@ function extractV2Code(msg) {
     const m = msg.match(/cbe\.com\.et\/(v2-[A-Za-z0-9_-]+)/i);
     return m ? normV2(m[1]) : null;
 }
+// CBE FT format: FT + YY (2 digits) + DDD (3-digit Julian day) + 5 alphanumeric chars (e.g. FT26336NZV98)
+// CBE T24 end-of-day cutoff rolls to next Julian day around 15:00-17:30 UTC (18:00-20:30 EAT)
+function parseFtDateInfo(ft) {
+    const m = String(ft || '').trim().toUpperCase().match(/^FT(\d{2})(\d{3})[A-Z0-9]{5,10}$/);
+    if (!m) return null;
+    const year = 2000 + parseInt(m[1], 10);
+    const ddd = parseInt(m[2], 10);
+    if (ddd < 1 || ddd > 366) return null;
+    const dayUtc = new Date(Date.UTC(year, 0, ddd));
+    if (dayUtc.getUTCFullYear() !== year && ddd === 366) return null;
+    const baseMs = dayUtc.getTime();
+    return {
+        ftDate: dayUtc.toISOString().slice(0, 10),
+        coreStart: new Date(baseMs - 6.5 * 3600000).toISOString(),   // prev day 17:30Z (20:30 EAT)
+        coreEnd: new Date(baseMs + 17.5 * 3600000).toISOString(),    // FT day 17:30Z
+        wideStart: new Date(baseMs - 10.5 * 3600000).toISOString(),  // prev day 13:30Z (16:30 EAT)
+        wideEnd: new Date(baseMs + 20.0 * 3600000).toISOString()     // FT day 20:00Z (23:00 EAT)
+    };
+}
 // receiver of an OUTGOING transfer only
 function extractRecipientAccount(msg, isCbe) {
     if (isCbe) {
@@ -90,6 +113,14 @@ function extractRecipientAccount(msg, isCbe) {
     }
     const tb = msg.match(/\(([0-9*+]{6,16})\)/);
     return tb ? tb[1].trim() : null;
+}
+function extractOwnAccountLast4(msg, isIncoming) {
+    if (!msg) return null;
+    const re = isIncoming
+        ? /to\s+(?:your\s+)?account\s+([0-9*]{4,20})/i
+        : /from\s+(?:your\s+)?account\s+([0-9*]{4,20})/i;
+    const m = msg.match(re);
+    return m ? m[1].replace(/\D/g, '').slice(-4) : null;
 }
 const last4 = (s) => String(s || '').replace(/\D/g, '').slice(-4);
 
@@ -279,6 +310,7 @@ async function ensureSchema() {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (audit_date, agent_id, bank))`);
     const idx = [
         'CREATE INDEX IF NOT EXISTS idx_cbe_v2 ON cbe_transactions (v2_code)',
+        `CREATE INDEX IF NOT EXISTS idx_cbe_pending ON cbe_transactions (created_at, amount) WHERE ref_no IS NULL`,
         `CREATE INDEX IF NOT EXISTS idx_cbe_locked ON cbe_transactions (amount) WHERE status = 'Sent_Locked'`,
         `CREATE INDEX IF NOT EXISTS idx_tb_locked ON telebirr_transactions (amount) WHERE status = 'Sent_Locked'`,
         `CREATE UNIQUE INDEX IF NOT EXISTS uq_cbe_wid ON cbe_transactions (claimed_txn_id) WHERE status = 'Payout_Verified'`,
@@ -340,13 +372,14 @@ function maybePrune() {
     if (Date.now() - lastPrune > 86400000) { lastPrune = Date.now(); setTimeout(() => runAuditAndPrune().catch(() => {}), 5000); }
 }
 
-// ================= CBE FT RESOLVER (runs only while rows are waiting) =================
-function fetchHttps(hostname, path, headers) {
+// ================= CBE FT RESOLVER + OPTIONAL BRANCH PDF VERIFIER =================
+function fetchHttpsBuffer(hostname, path, headers, port = 443, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
-        const req = https.request({ hostname, path, method: 'GET', headers, rejectUnauthorized: false, timeout: 5000 }, (res) => {
-            let d = '';
-            res.on('data', c => { if (d.length < 300000) d += c; });
-            res.on('end', () => resolve({ status: res.statusCode, body: d }));
+        const req = https.request({ hostname, port, path, method: 'GET', headers, rejectUnauthorized: false, timeout: timeoutMs }, (res) => {
+            const chunks = [];
+            let size = 0;
+            res.on('data', c => { if (size < 450000) { chunks.push(c); size += c.length; } });
+            res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
         });
         req.on('timeout', () => req.destroy(new Error('timeout')));
         req.on('error', reject);
@@ -354,68 +387,156 @@ function fetchHttps(hostname, path, headers) {
     });
 }
 const CBE_H = {
-    'X-App-ID': 'd1292e42-7400-49de-a2d3-9731caa4c819', 'X-App-Version': '0a01980b-9859-1369-8198-59f403820000',
-    'Accept': 'application/json', 'User-Agent': 'Mozilla/5.0'
+    'X-App-ID': 'd1292e42-7400-49de-a2d3-9731caa4c819',
+    'X-App-Version': '0a01980b-9859-1369-8198-59f403820000',
+    'Origin': 'https://mbreciept.cbe.com.et',
+    'Referer': 'https://mbreciept.cbe.com.et/',
+    'Accept': 'application/json, */*',
+    'User-Agent': 'Mozilla/5.0'
 };
 const CBE_API_HOST = 'mb.cbe.com.et';
 function cbeTargets(code) {
-    const raw = code.replace(/^v2-/i, ''), e = encodeURIComponent;
-    return [
-        { name: 'api-v2', host: CBE_API_HOST, path: `/api/v1/transactions/public/transaction-detail/${e('v2-' + raw)}`, headers: CBE_H },
-        { name: 'api-raw', host: CBE_API_HOST, path: `/api/v1/transactions/public/transaction-detail/${e(raw)}`, headers: CBE_H },
-        { name: 'receipt', host: 'mbreciept.cbe.com.et', path: `/${e('v2-' + raw)}`, headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'text/html,application/json' } }
+    const raw = normV2(code), e = encodeURIComponent;
+    const targets = [
+        { name: 'api-v2', host: CBE_API_HOST, path: `/api/v1/transactions/public/transaction-detail/${e(raw)}`, headers: CBE_H }
     ];
+    if (process.env.CBE_ALT_DETAIL_URL) {
+        try {
+            const u = new URL(process.env.CBE_ALT_DETAIL_URL.replace('{code}', e(raw)));
+            targets.push({ name: 'alt', host: u.hostname, port: u.port ? parseInt(u.port, 10) : 443, path: u.pathname + u.search, headers: CBE_H });
+        } catch (_) {}
+    }
+    return targets;
 }
 async function probeTarget(t) {
     try {
-        const r = await fetchHttps(t.host, t.path, t.headers);
-        const m = r.body.match(/\b(FT[A-Z0-9]{8,15})\b/i);
-        return { name: t.name, status: r.status, ft: m ? m[1].toUpperCase() : null, snippet: r.body.slice(0, 200).replace(/\s+/g, ' ') };
+        const r = await fetchHttpsBuffer(t.host, t.path, t.headers, t.port || 443, 8000);
+        const body = r.buf.toString('utf8');
+        let ft = null, detail = null;
+        if (r.status >= 200 && r.status < 300) {
+            try {
+                const j = JSON.parse(body);
+                const cand = str(j.id || j.reference || j.transactionId || j.ft || '');
+                const m = cand.match(/\b(FT[A-Z0-9]{8,15})\b/i) || body.match(/\b(FT[A-Z0-9]{8,15})\b/i);
+                ft = m ? m[1].toUpperCase() : null;
+            } catch (_) {
+                const m = body.match(/\b(FT[A-Z0-9]{8,15})\b/i);
+                ft = m ? m[1].toUpperCase() : null;
+            }
+        } else {
+            try { const j = JSON.parse(body); detail = j.detail || j.title || j.message || null; } catch (_) {}
+        }
+        return { name: t.name, status: r.status, ft, detail, snippet: body.slice(0, 200).replace(/\s+/g, ' ') };
     } catch (e) { return { name: t.name, status: 0, ft: null, error: e.message }; }
 }
 async function resolveFtNumber(v2, force = false) {
     if (!v2) return null;
+    v2 = normV2(v2);
     if (ftHit.has(v2)) return ftHit.get(v2);
     const miss = ftMiss.get(v2);
-    if (!force && miss && Date.now() - miss < 20000) return null;
+    if (!force && miss && Date.now() - miss < 15000) return null;
     const res = [];
     let hit = null;
     for (const t of cbeTargets(v2)) { const x = await probeTarget(t); res.push(x); if (x.ft) { hit = x; break; } }
-    if (hit) { ftHit.set(v2, hit.ft); trimMap(ftHit, 300); ftMiss.delete(v2); return hit.ft; }
-    console.error('FT resolve failed', v2, JSON.stringify(res.map(x => [x.name, x.status, x.error || ''])));
-    ftMiss.set(v2, Date.now()); trimMap(ftMiss, 300);
+    if (hit) { ftHit.set(v2, hit.ft); trimMap(ftHit, 500); ftMiss.delete(v2); return hit.ft; }
+    console.error('FT resolve failed', v2, JSON.stringify(res.map(x => [x.name, x.status, x.detail || x.error || ''])));
+    ftMiss.set(v2, Date.now()); trimMap(ftMiss, 500);
     return null;
 }
+
+// Optional: if CBE_ACCOUNT_SUFFIXES (e.g. "12349427,56783141") is configured in Render,
+// verify an FT directly against CBE's branch receipt server (https://apps.cbe.com.et:100/?id=FT+ACCT8)
+function getConfiguredSuffixes() {
+    const raw = str(process.env.CBE_ACCOUNT_SUFFIXES || process.env.CBE_ACCOUNTS || '');
+    if (!raw) return [];
+    return raw.split(/[\s,;]+/).map(s => s.replace(/\D/g, '')).filter(s => s.length >= 8).map(s => s.slice(-8));
+}
+function extractPdfText(buf) {
+    if (!buf || buf.length < 20 || !buf.slice(0, 8).toString('latin1').startsWith('%PDF')) return '';
+    const raw = buf.toString('latin1');
+    const parts = [raw];
+    const re = /stream\r?\n([\s\S]*?)endstream/g;
+    let m;
+    while ((m = re.exec(raw)) !== null) {
+        try {
+            const inflated = zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+            parts.push(inflated);
+        } catch (_) {}
+    }
+    return parts.join(' ').replace(/[()\\]/g, ' ').replace(/\s+/g, ' ');
+}
+async function verifyFtViaBranchPdf(ft, expectedAmount, rawSms, isIncoming, expectedParty) {
+    const suffixes = getConfiguredSuffixes();
+    if (!suffixes.length || !/^FT[A-Z0-9]{8,15}$/i.test(ft)) return null;
+    const ownLast4 = extractOwnAccountLast4(rawSms, isIncoming);
+    const matches = ownLast4 ? suffixes.filter(s => s.endsWith(ownLast4)) : suffixes;
+    const toTry = matches.length ? matches : suffixes.slice(0, 3);
+    for (const s8 of toTry) {
+        try {
+            const r = await fetchHttpsBuffer('apps.cbe.com.et', `/?id=${encodeURIComponent(ft + s8)}`, { 'Accept': 'application/pdf,*/*', 'User-Agent': 'Mozilla/5.0' }, 100, 7000);
+            if (r.status !== 200) continue;
+            const txt = extractPdfText(r.buf);
+            if (!txt) continue;
+            const amtFixed = Number(expectedAmount).toFixed(2);
+            const amtComma = Number(expectedAmount).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            const amtWhole = String(Math.round(expectedAmount));
+            const hasAmt = txt.includes(amtFixed) || txt.includes(amtComma) || txt.includes(amtWhole + ' ETB') || txt.includes('ETB ' + amtWhole);
+            if (!hasAmt) continue;
+            if (expectedParty) {
+                const pt = nameTokens(expectedParty);
+                if (pt.length && txt.toLowerCase().includes(pt[0])) return { verified: true, score: 1 };
+            }
+            return { verified: true, score: 0.9 };
+        } catch (_) {}
+    }
+    return null;
+}
+
+async function mapLimit(items, limit, fn) {
+    const out = new Array(items.length);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (idx < items.length) {
+            const i = idx++;
+            out[i] = await fn(items[i], i);
+        }
+    });
+    await Promise.all(workers);
+    return out;
+}
+
 async function settleFt(id, ft, v2) {
     try {
         await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, id]);
         dropRecent(); notify([ft, v2]);
         return 'Resolved';
     } catch (e) {
-        if (e.code === '23505') { await pool.query('DELETE FROM cbe_transactions WHERE id=$1 AND ref_no IS NULL', [id]); return 'Duplicate'; }
+        if (e.code === '23505') { await pool.query('DELETE FROM cbe_transactions WHERE id=$1 AND ref_no IS NULL', [id]); dropRecent(); notify([ft, v2]); return 'Duplicate'; }
         throw e;
     }
 }
 let resolverBusy = false, resolverTimer = null, resolveDelay = 15000;
 async function resolvePending() {
-    if (resolverBusy) return true;
+    if (resolverBusy) return { more: true, delay: resolveDelay };
     resolverBusy = true;
     try {
         const { rows } = await pool.query(
-            `SELECT id, v2_code FROM cbe_transactions
-             WHERE ref_no IS NULL AND v2_code IS NOT NULL AND resolve_attempts < 40
-               AND created_at > NOW() - INTERVAL '3 days'
+            `SELECT id, v2_code, resolve_attempts FROM cbe_transactions
+             WHERE ref_no IS NULL AND v2_code IS NOT NULL AND resolve_attempts < 120
+               AND created_at > NOW() - INTERVAL '7 days'
                AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill')
-             ORDER BY resolve_attempts ASC, id DESC LIMIT 10`);
-        if (!rows.length) return false;
+             ORDER BY (resolve_attempts < 5) DESC, resolve_attempts ASC, id DESC LIMIT 12`);
+        if (!rows.length) return { more: false, delay: 15000 };
         const failed = [];
-        for (const r of rows) {
+        await mapLimit(rows, 4, async (r) => {
             const ft = await resolveFtNumber(r.v2_code, true);
             if (ft) await settleFt(r.id, ft, r.v2_code); else failed.push(r.id);
-        }
+        });
         if (failed.length) await pool.query('UPDATE cbe_transactions SET resolve_attempts = resolve_attempts+1 WHERE id = ANY($1::int[])', [failed]);
-        return failed.length > 0 || rows.length === 10;
-    } catch (e) { console.error('resolver:', e.message); return true; }
+        const minAtt = Math.min(...rows.map(r => r.resolve_attempts || 0));
+        const maxBackoff = minAtt >= 12 ? 1800000 : 300000; // 30m once established stuck, 5m while fresh
+        return { more: failed.length > 0 || rows.length === 12, delay: maxBackoff };
+    } catch (e) { console.error('resolver:', e.message); return { more: true, delay: 300000 }; }
     finally { resolverBusy = false; }
 }
 function scheduleResolve(ms) {
@@ -424,7 +545,11 @@ function scheduleResolve(ms) {
     if (fresh) resolveDelay = 15000;
     resolverTimer = setTimeout(async () => {
         resolverTimer = null;
-        if (await resolvePending()) { resolveDelay = Math.min(resolveDelay * 2, 300000); scheduleResolve(); }
+        const r = await resolvePending();
+        if (r && r.more) {
+            resolveDelay = Math.min(resolveDelay * 2, r.delay || 300000);
+            scheduleResolve();
+        }
     }, fresh ? ms : resolveDelay);
 }
 
@@ -515,16 +640,114 @@ async function claimDeposit(table, col, val, amount, by, txn) {
          RETURNING amount, ref_no, sender_name, agent_id`, [val, amount, by, txn]);
     return r.rows[0] || null;
 }
+
+const pendingFtCandidates = async (amount, startIso, endIso, txType = 'Received', status = 'Unused') => (await pool.query(
+    `SELECT id, v2_code, sender_name, raw_sms, amount, created_at FROM cbe_transactions
+     WHERE ref_no IS NULL AND tx_type=$1 AND status=$2
+       AND ABS(amount-$3) < 0.01 AND COALESCE(category,$1) NOT IN ('ATM/Card','Airtime','Data','Bill')
+       AND created_at >= $4::timestamptz AND created_at <= $5::timestamptz
+     ORDER BY id DESC LIMIT 12`, [txType, status, amount, startIso, endIso])).rows;
+
+async function resolveAndBindPendingFt(ft, expected, txType, status, payerName) {
+    const ftInfo = parseFtDateInfo(ft);
+    const wideStart = ftInfo ? ftInfo.wideStart : new Date(Date.now() - AMOUNT_MATCH_HOURS * 3600000).toISOString();
+    const wideEnd = ftInfo ? ftInfo.wideEnd : new Date().toISOString();
+
+    const rows = await pendingFtCandidates(expected, wideStart, wideEnd, txType, status);
+    if (!rows.length) return { resolved: false, reason: 'none' };
+
+    // 1. Live CBE probe for every matching unresolved v2 row
+    await mapLimit(rows, 4, async (r) => {
+        if (!r.v2_code) return;
+        const got = await resolveFtNumber(r.v2_code, true);
+        if (got) await settleFt(r.id, got, r.v2_code).catch(() => {});
+    });
+
+    // Re-check if the exact FT just resolved cleanly!
+    const exact = await pool.query(`SELECT id FROM cbe_transactions WHERE ref_no=$1 LIMIT 1`, [ft]);
+    if (exact.rows.length) return { resolved: true };
+
+    // Reload rows that are still unresolved after CBE probe
+    const remaining = await pendingFtCandidates(expected, wideStart, wideEnd, txType, status);
+    if (!remaining.length) return { resolved: false, reason: 'none' };
+
+    // 2. If CBE_ACCOUNT_SUFFIXES is set, verify directly via CBE official Branch PDF receipt (apps.cbe.com.et:100)
+    if (getConfiguredSuffixes().length) {
+        let bestRow = null;
+        for (const r of remaining) {
+            const pdfCheck = await verifyFtViaBranchPdf(ft, expected, r.raw_sms, txType === 'Received', r.sender_name);
+            if (pdfCheck && pdfCheck.verified) {
+                bestRow = r;
+                if (pdfCheck.score >= 1) break;
+            }
+        }
+        if (bestRow) {
+            try { await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, bestRow.id]); dropRecent(); return { resolved: true, method: 'pdf' }; }
+            catch (e) { if (e.code === '23505') return { resolved: true }; throw e; }
+        }
+    }
+
+    // 3. Smart FT-date + unique-amount fallback when CBE receipt server returns HTTP 500
+    if (!ALLOW_AMOUNT_MATCH) return { resolved: false, reason: 'amount_match_off', pendingCount: remaining.length };
+    if (!ftInfo) {
+        const narrow = remaining.filter(r => Date.now() - new Date(r.created_at).getTime() <= 3600000);
+        if (narrow.length !== 1) return { resolved: false, reason: narrow.length > 1 ? 'ambiguous' : 'none', pendingCount: narrow.length };
+        try { await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, narrow[0].id]); dropRecent(); return { resolved: true, method: 'amount_narrow' }; }
+        catch (e) { if (e.code === '23505') return { resolved: true }; throw e; }
+    }
+
+    const cutoffMs = Date.now() - AMOUNT_MATCH_HOURS * 3600000;
+    const recent = remaining.filter(r => new Date(r.created_at).getTime() >= cutoffMs);
+    if (!recent.length) return { resolved: false, reason: 'expired', pendingCount: remaining.length };
+
+    const coreMs0 = new Date(ftInfo.coreStart).getTime(), coreMs1 = new Date(ftInfo.coreEnd).getTime();
+    const core = recent.filter(r => { const t = new Date(r.created_at).getTime(); return t >= coreMs0 && t <= coreMs1; });
+    let poolCands = core.length ? core : recent;
+
+    if (payerName && poolCands.length > 1) {
+        const named = poolCands.filter(r => scoreName(payerName, r.sender_name) >= MIN_SCORE);
+        if (named.length === 1) poolCands = named;
+    }
+
+    if (poolCands.length !== 1) {
+        return { resolved: false, reason: poolCands.length > 1 ? 'ambiguous' : 'none', pendingCount: poolCands.length };
+    }
+
+    try {
+        await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, poolCands[0].id]);
+        dropRecent();
+        return { resolved: true, method: 'ft_date_amount' };
+    } catch (e) {
+        if (e.code === '23505') return { resolved: true };
+        throw e;
+    }
+}
+
+async function claimPendingByFt(ft, expected, by, txn, payerName) {
+    const res = await resolveAndBindPendingFt(ft, expected, 'Received', 'Unused', payerName);
+    if (!res.resolved) return null;
+    return claimDeposit('cbe_transactions', 'ref_no', ft, expected, by, txn);
+}
+
 async function whyNot(table, col, val, bank, expected) {
     const r = await pool.query(`SELECT tx_type, ref_no, status, amount, category FROM ${table} WHERE ${col}=$1 LIMIT 1`, [val]);
-    if (!r.rows.length) return { status: 'Pending', bank };
+    if (!r.rows.length) {
+        if (bank === 'CBE' && col === 'ref_no' && /^FT[A-Z0-9]{8,15}$/i.test(val)) {
+            const ftInfo = parseFtDateInfo(val);
+            const ws = ftInfo ? ftInfo.wideStart : new Date(Date.now() - AMOUNT_MATCH_HOURS * 3600000).toISOString();
+            const we = ftInfo ? ftInfo.wideEnd : new Date().toISOString();
+            const pend = await pendingFtCandidates(expected, ws, we, 'Received', 'Unused');
+            if (pend.length) return { status: 'Resolving', bank, pending_count: pend.length };
+        }
+        return { status: 'Pending', bank };
+    }
     const x = r.rows[0];
     if (NON_HB.includes(x.category) || x.tx_type !== 'Received') return { status: 'Invalid_Transaction_Type', bank };
     if (!x.ref_no) return { status: 'Resolving', bank };
     if (x.status !== 'Unused') return { status: 'AlreadyUsed', bank };
     return { status: 'InvalidAmount', expected, actual: parseFloat(x.amount), bank };
 }
-async function tryDeposit(inp, expected, by, txn) {
+async function tryDeposit(inp, expected, by, txn, payerName) {
     const isTb = inp.type === 'tb';
     const table = isTb ? 'telebirr_transactions' : 'cbe_transactions', bank = isTb ? 'Telebirr' : 'CBE';
     let col = inp.type === 'v2' ? 'v2_code' : 'ref_no', val = inp.value;
@@ -533,7 +756,7 @@ async function tryDeposit(inp, expected, by, txn) {
     if (inp.type === 'v2') {
         const r = await pool.query('SELECT id, ref_no FROM cbe_transactions WHERE v2_code=$1 LIMIT 1', [val]);
         if (!r.rows.length || !r.rows[0].ref_no) {
-            const ft = await resolveFtNumber(val);
+            const ft = await resolveFtNumber(val, true);
             if (ft) {
                 if (r.rows.length) await settleFt(r.rows[0].id, ft, val).catch(() => {});
                 col = 'ref_no'; val = ft;
@@ -543,32 +766,10 @@ async function tryDeposit(inp, expected, by, txn) {
         }
     }
     if (inp.type === 'ft') {
-        const t2 = await claimPendingByFt(inp.value, expected, by, txn);
+        const t2 = await claimPendingByFt(inp.value, expected, by, txn, payerName);
         if (t2) return { tx: t2, bank };
     }
     return { why: await whyNot(table, col, val, bank, expected), keys: [inp.value, val] };
-}
-// FT given but its SMS row still has no FT: resolve the waiting rows of that amount via CBE, then claim.
-// If CBE is unreachable and ALLOW_AMOUNT_MATCH=on, bind the FT to the ONLY waiting row of that amount (last 60 min).
-const pendingRows = (amount, mins) => pool.query(
-    `SELECT id, v2_code FROM cbe_transactions WHERE ref_no IS NULL AND tx_type='Received' AND status='Unused'
-       AND ABS(amount-$1) < 0.01 AND COALESCE(category,'Received') NOT IN ('ATM/Card','Airtime','Data','Bill')
-       AND created_at > NOW() - ($2 || ' minutes')::interval ORDER BY id DESC LIMIT 5`, [amount, String(mins)]);
-async function claimPendingByFt(ft, expected, by, txn) {
-    const { rows } = await pendingRows(expected, 360);
-    if (!rows.length) return null;
-    for (const r of rows) {
-        const got = r.v2_code ? await resolveFtNumber(r.v2_code, true) : null;
-        if (got) await settleFt(r.id, got, r.v2_code).catch(() => {});
-    }
-    const tx = await claimDeposit('cbe_transactions', 'ref_no', ft, expected, by, txn);
-    if (tx || process.env.ALLOW_AMOUNT_MATCH !== 'on') return tx;
-    const left = (await pendingRows(expected, 60)).rows;
-    if (left.length !== 1) return null;
-    try { await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, left[0].id]); }
-    catch (e) { if (e.code === '23505') return null; throw e; }
-    dropRecent();
-    return claimDeposit('cbe_transactions', 'ref_no', ft, expected, by, txn);
 }
 app.get('/api/verify', async (req, res) => {
     if (!authVerify(req, res)) return;
@@ -579,15 +780,16 @@ app.get('/api/verify', async (req, res) => {
     if (isNaN(expected) || expected <= 0) return res.json({ status: 'Missing_Amount' });
     const by = str(req.query.username || req.query.claimed_by).slice(0, 100) || null;
     const txn = str(req.query.txn_id || req.query.claimed_txn_id).slice(0, 100) || null;
+    const payerName = str(req.query.name || req.query.sender || req.query.payer).slice(0, 100) || null;
     const wait = req.query.wait !== undefined ? clamp(parseInt(req.query.wait) || 0, 0, 20) : VERIFY_WAIT;
-    const key = [inp.type, inp.value, expected, by || '', txn || ''].join(':');
+    const key = [inp.type, inp.value, expected, by || '', txn || '', payerName || ''].join(':');
     try {
         let p = inflight.get(key);
         if (!p) {
             p = (async () => {
-                let r = await tryDeposit(inp, expected, by, txn);
+                let r = await tryDeposit(inp, expected, by, txn, payerName);
                 if (r.why && (r.why.status === 'Pending' || r.why.status === 'Resolving') && wait > 0) {
-                    if (await waitFor(r.keys, wait * 1000)) r = await tryDeposit(inp, expected, by, txn);
+                    if (await waitFor(r.keys, wait * 1000)) r = await tryDeposit(inp, expected, by, txn, payerName);
                 }
                 if (!r.tx) return r.why;
                 dropRecent();
@@ -651,7 +853,11 @@ async function handleWithdrawal(req, res, lock) {
             if (!inp) return res.json({ status: 'Missing_Ref' });
             const [bank, table] = inp.type === 'tb' ? BANKS[1] : BANKS[0];
             const col = inp.type === 'v2' ? 'v2_code' : 'ref_no';
-            const f = await pool.query(`SELECT id, tx_type, status, category, amount, ref_no, sender_name, agent_id, recipient_account, claimed_txn_id FROM ${table} WHERE ${col}=$1 LIMIT 1`, [inp.value]);
+            let f = await pool.query(`SELECT id, tx_type, status, category, amount, ref_no, sender_name, agent_id, recipient_account, claimed_txn_id FROM ${table} WHERE ${col}=$1 LIMIT 1`, [inp.value]);
+            if (!f.rows.length && inp.type === 'ft') {
+                await resolveAndBindPendingFt(inp.value, expected, 'Transferred', 'Sent_Locked', name);
+                f = await pool.query(`SELECT id, tx_type, status, category, amount, ref_no, sender_name, agent_id, recipient_account, claimed_txn_id FROM ${table} WHERE ref_no=$1 LIMIT 1`, [inp.value]);
+            }
             if (!f.rows.length) return res.json({ status: 'Not_Found', bank });
             const row = f.rows[0];
             if (NON_HB.includes(row.category) || row.tx_type !== 'Transferred') return res.json({ status: 'Invalid_Transaction_Type', bank });
@@ -706,14 +912,39 @@ app.post('/api/withdrawal-request', (req, res) => handleWithdrawal(req, res, tru
 app.get('/api/check-withdrawal', (req, res) => handleWithdrawal(req, res, false));
 
 // ================= 4. RECENT / CHECK (owner sees all, agent sees own) =================
-async function locate(inp) {
+async function pendingForFtDate(ft, amountOpt, agentIdOpt) {
+    const ftInfo = parseFtDateInfo(ft);
+    const startIso = ftInfo ? ftInfo.wideStart : new Date(Date.now() - AMOUNT_MATCH_HOURS * 3600000).toISOString();
+    const endIso = ftInfo ? ftInfo.wideEnd : new Date().toISOString();
+    const params = [startIso, endIso];
+    let extra = '';
+    if (amountOpt > 0) { params.push(amountOpt); extra += ` AND ABS(amount-$${params.length}) < 0.01`; }
+    if (agentIdOpt !== null && agentIdOpt !== undefined) { params.push(agentIdOpt); extra += ` AND agent_id=$${params.length}`; }
+    const { rows } = await pool.query(
+        `SELECT id, tx_type, amount, sender_name, status, category, v2_code, resolve_attempts, created_at
+         FROM cbe_transactions
+         WHERE ref_no IS NULL AND v2_code IS NOT NULL
+           AND created_at >= $1::timestamptz AND created_at <= $2::timestamptz ${extra}
+         ORDER BY id DESC LIMIT 10`, params);
+    return rows;
+}
+async function locate(inp, liveRetry = false, amountOpt = 0) {
     if (inp.type === 'tb') return { table: 'telebirr_transactions', col: 'ref_no', val: inp.value, bank: 'Telebirr' };
     const o = { table: 'cbe_transactions', bank: 'CBE', col: inp.type === 'v2' ? 'v2_code' : 'ref_no', val: inp.value };
     if (inp.type === 'v2') {
         const r = await pool.query('SELECT id, ref_no FROM cbe_transactions WHERE v2_code=$1 LIMIT 1', [inp.value]);
         if (!r.rows.length || !r.rows[0].ref_no) {
-            const ft = await resolveFtNumber(inp.value);
+            const ft = await resolveFtNumber(inp.value, liveRetry);
             if (ft) { if (r.rows.length) await settleFt(r.rows[0].id, ft, inp.value).catch(() => {}); o.col = 'ref_no'; o.val = ft; }
+        }
+    } else if (inp.type === 'ft' && liveRetry) {
+        const cur = await pool.query('SELECT id FROM cbe_transactions WHERE ref_no=$1 LIMIT 1', [inp.value]);
+        if (!cur.rows.length) {
+            const cands = await pendingForFtDate(inp.value, amountOpt || inp.amount || 0, null);
+            await mapLimit(cands, 4, async (c) => {
+                const ft = await resolveFtNumber(c.v2_code, true);
+                if (ft) await settleFt(c.id, ft, c.v2_code).catch(() => {});
+            });
         }
     }
     return o;
@@ -723,18 +954,33 @@ app.get('/api/check', async (req, res) => {
     if (!role) return res.status(401).json({ status: 'Unauthorized' });
     const inp = parseVerifyInput(req.query.ref, req.query.sms || req.query.text);
     if (!inp) return res.json({ status: 'Missing_Ref' });
+    const wantAmt = parseFloat(req.query.amount);
     try {
-        const t = await locate(inp);
+        const t = await locate(inp, true, isNaN(wantAmt) ? 0 : wantAmt);
         const r = await pool.query(`SELECT * FROM ${t.table} WHERE ${t.col}=$1 ${role.isOwner ? '' : 'AND agent_id=$2'} LIMIT 1`,
             role.isOwner ? [t.val] : [t.val, role.agentId]);
-        if (!r.rows.length) return res.json({ status: 'Not_Found', bank: t.bank, looked_for: t.val });
+        if (!r.rows.length) {
+            const extra = {};
+            if (t.bank === 'CBE' && inp.type === 'ft') {
+                const cands = await pendingForFtDate(inp.value, isNaN(wantAmt) ? 0 : wantAmt, role.isOwner ? null : role.agentId);
+                if (cands.length) {
+                    extra.pending_candidates = cands.map(c => ({
+                        id: c.id, type: c.tx_type, amount: parseFloat(c.amount), party: c.sender_name,
+                        usage: c.status, v2_code: c.v2_code, created_at: c.created_at
+                    }));
+                    extra.hint = 'CBE receipt API has not returned the FT yet for these SMS rows from the same day. Deposits still auto-match by FT date + amount, or use /api/cbe/resolve.';
+                }
+            }
+            return res.json({ status: 'Not_Found', bank: t.bank, looked_for: t.val, ...extra });
+        }
         const x = r.rows[0], nm = await nameMap();
         return res.json({
             status: x.ref_no ? 'Found' : 'Found_FT_Pending', bank: t.bank, type: x.tx_type, amount: parseFloat(x.amount),
             ref_no: x.ref_no, party: x.sender_name, usage: x.status, category: x.category || null,
             balance: x.balance != null ? parseFloat(x.balance) : null, v2_code: x.v2_code || null, created_at: x.created_at || null,
             agent_id: x.agent_id || null, agent: nm(x.agent_id), recipient_account: x.recipient_account || null,
-            claimed_by: x.claimed_by || null, claimed_txn_id: x.claimed_txn_id || null, claimed_at: x.claimed_at || null
+            claimed_by: x.claimed_by || null, claimed_txn_id: x.claimed_txn_id || null, claimed_at: x.claimed_at || null,
+            ...(x.ref_no ? {} : { resolve_attempts: x.resolve_attempts || 0 })
         });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
@@ -766,12 +1012,23 @@ app.get('/api/why', async (req, res) => {
     if (!authAdmin(req, res)) return;
     const inp = parseVerifyInput(req.query.ref, req.query.sms || req.query.text);
     if (!inp) return res.json({ status: 'Missing_Ref' });
+    const want = parseFloat(req.query.amount);
     try {
-        const t = await locate(inp);
-        const r = await pool.query(`SELECT tx_type, status, category, amount, ref_no, agent_id, claimed_by, created_at FROM ${t.table} WHERE ${t.col}=$1 LIMIT 1`, [t.val]);
-        if (!r.rows.length) return res.json({ status: 'NoSmsYet', bank: t.bank, looked_for: t.val,
-            hint: 'Server never received this SMS: check AK Finance token/URL, Test Connection, and that the SMS was forwarded.' });
-        const x = r.rows[0], want = parseFloat(req.query.amount);
+        const t = await locate(inp, true, isNaN(want) ? 0 : want);
+        const r = await pool.query(`SELECT tx_type, status, category, amount, ref_no, v2_code, agent_id, claimed_by, created_at FROM ${t.table} WHERE ${t.col}=$1 LIMIT 1`, [t.val]);
+        if (!r.rows.length) {
+            if (t.bank === 'CBE' && inp.type === 'ft') {
+                const cands = await pendingForFtDate(inp.value, isNaN(want) ? 0 : want, null);
+                if (cands.length) {
+                    return res.json({ status: 'Pending_FT_Resolve', bank: 'CBE', looked_for: t.val,
+                        pending_candidates: cands.map(c => ({ id: c.id, tx_type: c.tx_type, amount: parseFloat(c.amount), sender_name: c.sender_name, status: c.status, v2_code: c.v2_code, created_at: c.created_at })),
+                        hint: 'SMS arrived with v2 link, but CBE receipt API returned HTTP 500. /api/verify auto-matches by FT date + amount, or bind manually via /api/cbe/resolve.' });
+                }
+            }
+            return res.json({ status: 'NoSmsYet', bank: t.bank, looked_for: t.val,
+                hint: 'Server never received this SMS: check AK Finance token/URL, Test Connection, and that the SMS was forwarded.' });
+        }
+        const x = r.rows[0];
         return res.json({ status: 'SmsFound', bank: t.bank, row: x, checks: {
             is_received: x.tx_type === 'Received', unused: x.status === 'Unused', ref_ready: !!x.ref_no,
             eligible_category: !NON_HB.includes(x.category), amount_matches: isNaN(want) ? 'amount not given' : Math.abs(parseFloat(x.amount) - want) < 0.01 } });
@@ -864,14 +1121,14 @@ app.get('/api/cbe/debug', async (req, res) => {
 });
 app.get('/api/cbe/retry', async (req, res) => {
     if (!authAdmin(req, res)) return;
-    await pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '3 days'").catch(() => {});
+    await pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '7 days'").catch(() => {});
     ftMiss.clear(); scheduleResolve(500);
     return res.json({ status: 'OK' });
 });
 app.get('/api/cbe/pending', async (req, res) => {
     if (!authAdmin(req, res)) return;
     try {
-        const r = await pool.query(`SELECT id, v2_code, amount, sender_name, resolve_attempts AS attempts FROM cbe_transactions
+        const r = await pool.query(`SELECT id, v2_code, tx_type, status, amount, sender_name, resolve_attempts AS attempts, created_at FROM cbe_transactions
             WHERE ref_no IS NULL AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill') ORDER BY id DESC LIMIT 50`);
         return res.json({ status: 'OK', count: r.rows.length, items: r.rows });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
@@ -916,7 +1173,7 @@ async function checkStuckFt(force = false) {
         const rows = force ? all : all.filter(r => !alerted.has(r.id));
         if (!rows.length) return { stuck: all.length, alerted_now: 0 };
         const text = `⚠ CBE FT not found (${rows.length}) - ${ALERT_AFTER_MIN}+ min unresolved\n` +
-            rows.slice(0, 10).map(r => `${r.tx_type} ${r.amount} ETB · ${r.age_min}m · ${r.receipt_link}`).join('\n') +
+            rows.slice(0, 10).map(r => `${r.tx_type} ${r.amount} ETB · ${r.sender_name || ''} · ${r.age_min}m · ${r.receipt_link}`).join('\n') +
             (rows.length > 10 ? `\n... +${rows.length - 10} more` : '');
         const res = await tgSend(text);
         if (res.ok) { rows.forEach(r => alerted.add(r.id)); trimMap(alerted, 1000); alertState.sent++; alertState.last_sent = new Date().toISOString(); alertState.last_error = null; }
@@ -929,7 +1186,7 @@ function startFtAlerts() {
     setTimeout(() => checkStuckFt(), 60000);
     setInterval(() => checkStuckFt(), ALERT_EVERY_MIN * 60 * 1000);
 }
-const alertRoute = (fn, methods = ['get']) => async (req, res) => {
+const alertRoute = (fn) => async (req, res) => {
     if (!authAdmin(req, res)) return;
     try { return res.json(await fn(req)); } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 };
@@ -943,7 +1200,9 @@ reg('/api/alerts', listAlerts);
 reg('/api/admin/ft-alerts', listAlerts);                       // old path kept
 // GET /api/alerts/config -> settings + checker state (token is never shown)
 reg('/api/alerts/config', async () => ({ status: 'OK', telegram_configured: !!(ALERT_BOT && ALERT_CHAT), chat_id: ALERT_CHAT || null,
-    alert_after_min: ALERT_AFTER_MIN, check_every_min: ALERT_EVERY_MIN, window_days: ALERT_WINDOW_DAYS, already_alerted: alerted.size, ...alertState }));
+    alert_after_min: ALERT_AFTER_MIN, check_every_min: ALERT_EVERY_MIN, window_days: ALERT_WINDOW_DAYS,
+    allow_amount_match: ALLOW_AMOUNT_MATCH, branch_pdf_configured: getConfiguredSuffixes().length > 0,
+    already_alerted: alerted.size, ...alertState }));
 // GET|POST /api/alerts/test -> sends a test message to Telegram and tells you if it worked
 reg('/api/alerts/test', async () => ({ status: 'OK', telegram: await tgSend('✅ Alert test from verify-server') }), ['get', 'post']);
 // GET|POST /api/alerts/run?force=1 -> run the check now (force=1 re-sends rows already alerted)
@@ -980,4 +1239,8 @@ if (require.main === module) {
         .then(() => app.listen(PORT, () => { console.log(`Gateway on port ${PORT}`); scheduleResolve(5000); startFtAlerts(); }))
         .catch((e) => { console.error('Startup schema error:', e); process.exit(1); });
 }
-module.exports = { classify, extractAmount, extractBalance, extractTelebirrRef, extractParty, detectCategory, extractV2Code, extractDirectFt, extractRecipientAccount, parseVerifyInput, scoreName, lev };
+module.exports = {
+    app, pool, classify, extractAmount, extractBalance, extractTelebirrRef, extractParty, detectCategory,
+    extractV2Code, extractDirectFt, extractRecipientAccount, extractOwnAccountLast4, parseFtDateInfo,
+    parseVerifyInput, scoreName, lev, resolveAndBindPendingFt, claimPendingByFt, locate, tryDeposit
+};
