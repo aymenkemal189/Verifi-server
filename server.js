@@ -573,6 +573,9 @@ async function roleOf(req) {
     return a ? { isOwner: false, agentId: a.id, name: a.name } : null;
 }
 
+
+require('./wallets')({ app, pool, str, clamp, bodyOf, scoreName, nameMap, authVerify, roleOf, isOwnerToken, findAgentByToken, findAgentByMsg, RETENTION_DAYS, VERIFY_WAIT });
+
 // ================= 1. SMS WEBHOOK (GET or POST) =================
 async function handleWebhook(req, res) {
     const q = { ...req.query, ...bodyOf(req) };
