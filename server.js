@@ -1,3 +1,4 @@
+'use strict';
 require('dotenv').config();
 const express = require('express');
 const { Pool } = require('pg');
@@ -6,6 +7,7 @@ const https = require('https');
 const crypto = require('crypto');
 const zlib = require('zlib');
 
+// ================= ENV & CONFIG =================
 const SECRET_TOKEN = process.env.SECRET_TOKEN;
 if (!SECRET_TOKEN && require.main === module) {
     console.error('SECRET_TOKEN env var is missing. Set it in Render > Environment.');
@@ -18,14 +20,49 @@ const VERIFY_WAIT = Math.min(Math.max(parseInt(process.env.VERIFY_WAIT_SECONDS |
 // smart FT-date + unique-amount fallback when CBE receipt API returns 500 (set ALLOW_AMOUNT_MATCH=off to disable)
 const ALLOW_AMOUNT_MATCH = String(process.env.ALLOW_AMOUNT_MATCH || 'on').toLowerCase() !== 'off';
 const AMOUNT_MATCH_HOURS = Math.min(Math.max(parseInt(process.env.AMOUNT_MATCH_HOURS || '48', 10) || 48, 1), 168);
+// optional: require owner/agent token on /api/ai/chat and /api/ai/parse-sms (set REQUIRE_AI_TOKEN=on to enable)
+const REQUIRE_AI_TOKEN = String(process.env.REQUIRE_AI_TOKEN || 'off').toLowerCase() === 'on';
+// optional: comma-separated extra origins allowed to call /api/ai/*
+const AI_EXTRA_ORIGINS = String(process.env.AI_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
 
 const app = express();
 app.disable('x-powered-by');
 app.set('etag', false);
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '20kb' }));
-app.use(express.urlencoded({ extended: true, limit: '20kb' }));
-app.use(cors());
+
+// Keep webhook/verify bodies capped at 20kb; allow up to 2mb only for /api/ai/* ledger summaries
+const jsonSmall = express.json({ limit: '20kb' });
+const jsonAi = express.json({ limit: '2mb' });
+const urlSmall = express.urlencoded({ extended: true, limit: '20kb' });
+app.use((req, res, next) => (req.path.startsWith('/api/ai') ? jsonAi(req, res, next) : jsonSmall(req, res, next)));
+app.use((req, res, next) => (req.path.startsWith('/api/ai') ? next() : urlSmall(req, res, next)));
+
+// Scoped CORS for /api/ai/* (allows Ak Finance web, *.run.app, Capacitor Android/iOS APK, and APP_URL / AI_ALLOWED_ORIGINS)
+const mainCors = cors();
+app.use((req, res, next) => {
+    if (!req.path.startsWith('/api/ai')) return mainCors(req, res, next);
+    const origin = String(req.headers.origin || '');
+    const appUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const isAllowedOrigin =
+        origin === 'https://localhost' ||
+        origin === 'http://localhost' ||
+        /^https?:\/\/localhost:\d+$/i.test(origin) ||
+        origin === 'capacitor://localhost' ||
+        /^https:\/\/[a-z0-9-]+\.run\.app$/i.test(origin) ||
+        (appUrl && origin === appUrl) ||
+        AI_EXTRA_ORIGINS.includes(origin);
+    if (origin && isAllowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-verify-token, Authorization');
+    }
+    if (req.method === 'OPTIONS') return res.status(204).end();
+    next();
+});
 
 const pool = new Pool({
     connectionString: process.env.DATABASE_URL,
@@ -37,6 +74,7 @@ const pool = new Pool({
 });
 pool.on('error', (e) => console.error('pool error:', e.message));
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e && e.message));
+
 const inflight = new Map();   // identical concurrent verify requests share one DB run
 // when the DB queue is long, answer fast so HuluBet retries later; the SMS webhook is never shed
 app.use(['/api/verify', '/api/verify-withdrawal', '/api/withdrawal-request', '/api/check-withdrawal'],
@@ -48,7 +86,7 @@ const str = (v) => String(v ?? '').trim();
 const clamp = (n, a, b) => Math.min(Math.max(n, a), b);
 const bodyOf = (req) => (req.body && typeof req.body === 'object' ? req.body : {});
 
-// ================= PARSING =================
+// ================= CBE & TELEBIRR PARSING =================
 const AM_IN = /ተቀብለዋል|ገቢ ሆኗል/;
 const AM_OUT = /ከፍለዋል|ልከዋል|አስተላልፈዋል|ገዝተዋል|ተላልፏል|ወጪ ሆኗል/;
 const NUM = '([0-9,]+(?:\\.[0-9]{1,2})?)';
@@ -190,7 +228,7 @@ function parseVerifyInput(refIn, smsIn) {
 function nameTokens(n) {
     const c = String(n || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
         .replace(/\b(?:ato|wro|mr|mrs|ms|dr|eng)\b/g, ' ').replace(/\s+/g, ' ').trim();
-    return c ? c.split(' ').filter(t => t.length >= 2) : [];
+    return c ? c.split(' ').filter((t) => t.length >= 2) : [];
 }
 function lev(a, b) {
     if (a === b) return 0;
@@ -228,8 +266,143 @@ function scoreName(reqName, candParty) {
         if (best) { hit++; total += best; }
     });
     const need = rt.length <= 2 ? rt.length : Math.ceil(rt.length * 0.75);
-    if (!ct.some(c => tokSim(rt[0], c)) || hit < need) return 0;
+    if (!ct.some((c) => tokSim(rt[0], c)) || hit < need) return 0;
     return Math.min(1, total / rt.length);
+}
+
+// ================= WALLETS PARSING (CBEBirr, eBirr-KAAFI, eBirr-COOPay, M-Pesa) =================
+// Content-first detection (wrong sender cannot fool it) + Amharic / English / Afaan Oromo tolerance.
+const WT = 'wallet_transactions';
+const WALLETS = { cbebirr: 'CBEBirr', kaafi: 'eBirr-KAAFI', coopay: 'eBirr-COOPay', mpesa: 'M-Pesa' };
+const W_NON_HB = ['Airtime', 'Data', 'Bill'];
+const W_N = '(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)';
+const W_AMT = '(?:ETB\\s*' + W_N + '|' + W_N + '\\s*(?:ብር|Birr|Br\\b))';
+const wNum = (m) => (m ? parseFloat(m[1].replace(/,/g, '')) : null);
+const wNumAny = (m) => (m ? parseFloat(String(m[1] || m[2]).replace(/,/g, '')) : null);
+const isMainBank = (v) => /^(?:cbe|telebirr|tele)$/.test(String(v || '').toLowerCase().replace(/[^a-z]/g, ''));
+const walletList = (v) => {
+    const s = String(v || '').toLowerCase().replace(/[^a-z]/g, '');
+    if (s === 'cbebirr') return ['cbebirr'];
+    if (s === 'kaafi' || s === 'ebirrkaafi') return ['kaafi'];
+    if (s === 'coopay' || s === 'ebirrcoopay') return ['coopay'];
+    if (s === 'ebirr') return ['kaafi', 'coopay'];
+    if (s === 'mpesa') return ['mpesa'];
+    return null;
+};
+const walletLabelOf = (wl) => (wl.length > 1 ? 'eBirr' : WALLETS[wl[0]]);
+
+const W_IN_RE = /ተቀብለዋል|ተልኮሎታል|ተልኮልዎታል|ደርሶዎታል|ገቢ\s*ሆኗል|\breceived\b|siif\s+ergame|fudhatte|argatte|argattan|galmaa'?e|qaqqabe/i;
+const W_OUT_RE = /ልከዋል|ከፍለዋል|አስተላልፈዋል|\bsent\b|\btransferred\b|ergite|ergitan|ergame|kaffalte|kaffaltan|baase/i;
+function walletDirection(core) {
+    const i = core.search(W_IN_RE);
+    // Strip "siif ergame" before matching OUT_RE so generic "ergame" never overrides incoming Oromo SMS
+    const o = core.replace(/siif\s+ergame/ig, ' ').search(W_OUT_RE);
+    if (i < 0 && o < 0) return null;
+    return o < 0 || (i >= 0 && i < o) ? 'in' : 'out';
+}
+function detectWallet(msg, sender) {
+    const s = String(sender || '');
+    // 1) Content-first (wrong/typed sender cannot fool it)
+    if (/CBE\s*Birr\s*account|cbepay\d*\.cbe\.com\.et/i.test(msg) || (/\d\s*Br\b/.test(msg) && /ደረሰኝ\s*ቁጥር/.test(msg))) return 'cbebirr';
+    if (/EBIRR-KAAFI|EBIRR-COOPAY|\[-?EBIRR|receipt\.ebirr\.com/i.test(msg)) return 'ebirr';
+    if (/m-pesabusiness\.safaricom|M-?PESA/i.test(msg)) return 'mpesa';
+    // 2) Sender fallback: CBEBirr checked BEFORE eBirr ("CBEBirr" contains "EBirr")
+    if (/cbe[\s_-]*birr/i.test(s)) return 'cbebirr';
+    if (/coopay|^\s*e[\s_-]*birr|kaafi/i.test(s)) return 'ebirr';
+    if (/m[\s_-]?pesa|safaricom/i.test(s)) return 'mpesa';
+    return null;
+}
+function detectWalletCategory(core, isIncoming) {
+    if (isIncoming) return 'Received';
+    if (/\b(?:airtime|recharge|top\s*up)\b|አየር\s*ሰዓት|የአየር/i.test(core)) return 'Airtime';
+    if (/\b(?:data|package|bundle)\b|ኢንተርኔት\s*ጥቅል|ዳታ/i.test(core)) return 'Data';
+    if (/\b(?:bill|utility|electric)\b/i.test(core)) return 'Bill';
+    return /ከፍለዋል|\bpaid\b|\bpurchase\b/i.test(core) ? 'Payment' : 'Transfer';
+}
+function fillWalletGeneric(out, msg, core) {
+    if (!out.amount || out.balance === null) {
+        const all = [], re = new RegExp(W_AMT, 'ig');
+        let m;
+        while ((m = re.exec(core)) !== null) all.push(wNumAny(m));
+        if (!out.amount && all.length) out.amount = all[0];
+        if (out.balance === null && all.length > 1) out.balance = all[all.length - 1];
+    }
+    if (!out.ref) {
+        const u = msg.match(/(?:TID=|receipt\/)([A-Z0-9]{8,14})/i);
+        const g = msg.replace(/https?:\/\/\S+/g, ' ').match(/\b(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{8,14}\b/);
+        out.ref = u ? u[1].toUpperCase() : g ? g[0] : null;
+    }
+}
+function splitWalletPhone(name, account) {
+    const m = String(name || '').match(/^([0-9*+]{6,16})\s*-\s*(.+)$/);
+    return m ? { name: m[2].trim(), account: m[1] } : { name: String(name || '').trim(), account: account || null };
+}
+function parseWalletSms(message, sender) {
+    const msg = String(message || '').replace(/\s+/g, ' ').trim();
+    const fam = detectWallet(msg, sender);
+    if (!fam) return null;
+    const wallet = fam === 'ebirr' ? (/COOPay/i.test(msg + ' ' + sender) ? 'coopay' : 'kaafi') : fam;
+    const core = msg.split(/ደረሰኝዎን|https?:\/\/|get your receipt|view your receipt|your receipt|get extra|to buy click|for your feedback|for feedback|for invoice|use the below link|በ\s*M-PESA\s*የ\s*\d/i)[0];
+    const out = { wallet, label: WALLETS[wallet], provider: WALLETS[wallet], msg, isIncoming: false, isOutgoing: false,
+        amount: 0, balance: null, fee: null, ref: null, party: null, account: null, category: null };
+    const dir = walletDirection(core);
+    let party = null, acct = null;
+    if (fam === 'cbebirr') {
+        const balRe = new RegExp('(?:ቀሪ\\s*[ሒሂ]ሳብ|balance\\s*(?:is)?)\\s*' + W_N + '\\s*Br', 'i');
+        out.balance = wNum(core.match(balRe));
+        out.amount = wNum(core.replace(balRe, ' ').match(new RegExp(W_N + '\\s*Br', 'i'))) || 0;
+        out.ref = ((msg.match(/(?:ደረሰኝ\s*ቁጥር|Txn\s*ID|Transaction\s*(?:ID|number)|TID=)\s*[:=]?\s*(?=[A-Z0-9]*\d)([A-Z0-9]{8,14})/i) || [])[1] || '').toUpperCase() || null;
+        const p = dir === 'out' ? core.match(/(?:ለ|\bto)\s+(.+?)\s+(?:በቀን|on\b)/i) : core.match(/(?:ከ|\bfrom)\s+(.+?)\s+(?:በቀን|on\b|ተቀብ)/i);
+        if (p) party = p[1];
+    } else if (fam === 'ebirr') {
+        const stripped = msg.replace(new RegExp('(?:charges?|vat)\\s*:?\\s*ETB\\s*' + W_N, 'ig'), ' ');
+        const balRe = new RegExp('(?:balance\\s*(?:is)?)\\s*ETB\\s*' + W_N, 'i');
+        out.balance = wNum(msg.match(balRe));
+        const noBal = stripped.replace(balRe, ' ');
+        out.amount = wNum(noBal.match(new RegExp('you sent\\s+ETB\\s*' + W_N, 'i')) || noBal.match(new RegExp('Confirmed\\.?\\s*ETB\\s*' + W_N, 'i'))
+            || noBal.match(new RegExp('received\\s+ETB\\s*' + W_N, 'i')) || noBal.match(new RegExp('ETB\\s*' + W_N, 'i'))) || 0;
+        out.fee = wNum(msg.match(new RegExp('Charges\\s*:?\\s*ETB\\s*' + W_N, 'i')));
+        out.ref = ((msg.match(/\b(?:Id|Ref|Txn(?:\s*id)?)\s*[:#]?\s*([A-Z0-9]{8,14})/i) || [])[1] || '').toUpperCase() || null;
+        out.provider = wallet === 'coopay' ? 'COOPay' : 'KAAFI';
+        const p = dir === 'out' ? msg.match(/\bto\s+(.+?)\s*\(([0-9*+]{6,16})\)/i) : msg.match(/\bfrom\s+(.+?)\s*\(([0-9*+]{6,16})\)/i);
+        if (p) { party = p[1]; acct = p[2]; }
+    } else {   // mpesa: Amharic + English
+        const balRe = new RegExp('(?:ቀሪ\\s*[ሒሂ]ሳብ|balance\\s*(?:is)?)\\s*' + W_AMT, 'i');
+        const feeRe = new RegExp('(?:ክፍያ|(?:service\\s*|transaction\\s*)?(?:fee|charges?))\\s*(?:is|:)?\\s*' + W_AMT, 'i');
+        out.balance = wNumAny(core.match(balRe));
+        out.fee = wNumAny(core.match(feeRe));
+        const noFees = core.replace(balRe, ' ').replace(feeRe, ' ');
+        out.amount = wNumAny(noFees.match(new RegExp(W_AMT, 'i'))) || 0;
+        out.ref = ((msg.match(/(?:መለያ\s*ቁጥር|receipt\/|transaction\s*(?:id|no\.?|number)|\bref(?:erence)?(?:\s*no)?)\s*(?:is)?\s*[:#]?\s*(?=[A-Z0-9]*\d)([A-Z0-9]{8,14})/i) || [])[1] || '').toUpperCase() || null;
+        const ph = '(?:[\\s-]+([0-9*+]{6,16}))?';
+        const p = dir === 'out'
+            ? (core.match(new RegExp('ብር\\s*ለ\\s*(.+?)' + ph + '\\s+በ')) || core.match(new RegExp('\\bto\\s+(.+?)' + ph + '\\s*(?:\\bon\\b|\\bat\\b|\\.|,)', 'i')) || core.match(/ለ\s*([^።፣\d][^።፣]*?)\s+በ/))
+            : (core.match(new RegExp('ከ\\s*(.+?)' + ph + '\\s+(?:በ|ላይ|ተቀብ)')) || core.match(new RegExp('\\bfrom\\s+(.+?)' + ph + '\\s*(?:\\bon\\b|\\bat\\b|\\.|,)', 'i')));
+        if (p) {
+            party = p[1].replace(/\s+\d[\d,.]*\s*ብር\s*$/, '').trim(); acct = p[2] || null;
+            const tl = party.match(/\s+([0-9*+]{6,16})$/);
+            if (!acct && tl) { acct = tl[1]; party = party.slice(0, tl.index).trim(); }
+        }
+    }
+    fillWalletGeneric(out, msg, core);
+    const sp = splitWalletPhone(party, acct);
+    out.party = (sp.name || out.label + ' Client').slice(0, 100);
+    out.account = sp.account;
+    if (!dir) {
+        if (out.amount && out.ref) return { ...out, unknownDir: true, category: 'Unknown' };   // language unknown: webhook decides by balance delta
+        return { ...out, ignore: 'Not a payment SMS' };
+    }
+    out.isIncoming = dir === 'in'; out.isOutgoing = dir === 'out';
+    out.category = detectWalletCategory(sp.name ? core.replace(sp.name, ' ') : core, out.isIncoming);
+    return out;
+}
+function refFrom(text) {
+    text = String(text || '').trim();
+    if (!text) return null;
+    if (text.length > 30) { const p = parseWalletSms(text); if (p && p.ref) return p.ref; }
+    const r = text.match(/receipt\/([A-Z0-9]{8,14})\b/i);
+    if (r) return r[1].toUpperCase();
+    return /^[A-Za-z0-9]{8,14}$/.test(text) ? text.toUpperCase() : null;
 }
 
 // ================= CACHES =================
@@ -241,11 +414,11 @@ async function getAgents() {
     return agentCache.list;
 }
 const dropAgentCache = () => { agentCache = { list: null, at: 0 }; };
-async function findAgentByToken(tk) { return tk ? (await getAgents()).find(a => a.active && a.token === tk) || null : null; }
-async function findAgentByMsg(msg) { return (await getAgents()).find(a => a.active && a.match_text && msg.includes(a.match_text)) || null; }
+async function findAgentByToken(tk) { return tk ? (await getAgents()).find((a) => a.active && a.token === tk) || null : null; }
+async function findAgentByMsg(msg) { return (await getAgents()).find((a) => a.active && a.match_text && msg.includes(a.match_text)) || null; }
 async function nameMap() {
     const l = await getAgents().catch(() => []);
-    return (id) => !id ? 'Owner' : ((l.find(a => a.id === id) || {}).name || 'Agent ' + id);
+    return (id) => (!id ? 'Owner' : ((l.find((a) => a.id === id) || {}).name || 'Agent ' + id));
 }
 
 const recentCache = new Map();
@@ -266,18 +439,33 @@ function waitFor(keys, ms) {
         w.finish = (v) => {
             if (w.done) return;
             w.done = true; waiting--; clearTimeout(w.t);
-            keys.forEach(k => { const s = waiters.get(k); if (s) { s.delete(w); if (!s.size) waiters.delete(k); } });
+            keys.forEach((k) => { const s = waiters.get(k); if (s) { s.delete(w); if (!s.size) waiters.delete(k); } });
             resolve(v);
         };
         w.t = setTimeout(() => w.finish(false), ms);
-        keys.forEach(k => { if (!waiters.has(k)) waiters.set(k, new Set()); waiters.get(k).add(w); });
+        keys.forEach((k) => { if (!waiters.has(k)) waiters.set(k, new Set()); waiters.get(k).add(w); });
     });
 }
 function notify(keys) {
-    keys.filter(Boolean).forEach(k => { const s = waiters.get(k); if (s) [...s].forEach(w => w.finish(true)); });
+    keys.filter(Boolean).forEach((k) => { const s = waiters.get(k); if (s) [...s].forEach((w) => w.finish(true)); });
 }
 
 // ================= SCHEMA (automatic, safe to re-run) =================
+let walletSchemaReady = null;
+function ensureWalletSchema() {
+    return walletSchemaReady || (walletSchemaReady = (async () => {
+        await pool.query(`CREATE TABLE IF NOT EXISTS ${WT} (
+            id SERIAL PRIMARY KEY, wallet TEXT NOT NULL, provider TEXT, tx_type TEXT NOT NULL, sender_name TEXT, party_account TEXT,
+            amount NUMERIC(14,2) NOT NULL, fee NUMERIC(14,2), ref_no TEXT NOT NULL, raw_sms TEXT, status TEXT NOT NULL DEFAULT 'Unused',
+            category TEXT, balance NUMERIC, agent_id INTEGER, claimed_by TEXT, claimed_txn_id TEXT, claimed_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), UNIQUE (wallet, ref_no))`);
+        await pool.query(`UPDATE ${WT} SET wallet = CASE WHEN provider='COOPay' THEN 'coopay' ELSE 'kaafi' END WHERE wallet='ebirr'`).catch(() => {});
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_wt_locked ON ${WT} (amount) WHERE status = 'Sent_Locked'`);
+        await pool.query(`CREATE INDEX IF NOT EXISTS idx_wt_ref ON ${WT} (ref_no)`);
+        await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_wt_wid ON ${WT} (claimed_txn_id) WHERE status = 'Payout_Verified'`);
+    })().catch((e) => { walletSchemaReady = null; throw e; }));
+}
+
 async function ensureSchema() {
     await pool.query(`CREATE TABLE IF NOT EXISTS agents (
         id SERIAL PRIMARY KEY, name TEXT NOT NULL, token TEXT UNIQUE NOT NULL, match_text TEXT,
@@ -296,7 +484,6 @@ async function ensureSchema() {
     for (const [, t] of BANKS) for (const c of common) await pool.query(`ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS ${c}`);
     await pool.query('ALTER TABLE cbe_transactions ADD COLUMN IF NOT EXISTS v2_code TEXT');
     await pool.query('ALTER TABLE cbe_transactions ADD COLUMN IF NOT EXISTS resolve_attempts INTEGER NOT NULL DEFAULT 0');
-    // allow the statuses Payout_Verified / Audit_Only if an old CHECK constraint exists
     await pool.query(`DO $$ DECLARE r record; BEGIN
         FOR r IN SELECT conname, conrelid::regclass AS t FROM pg_constraint
                  WHERE contype='c' AND conrelid IN ('cbe_transactions'::regclass,'telebirr_transactions'::regclass)
@@ -316,7 +503,7 @@ async function ensureSchema() {
         `CREATE UNIQUE INDEX IF NOT EXISTS uq_cbe_wid ON cbe_transactions (claimed_txn_id) WHERE status = 'Payout_Verified'`,
         `CREATE UNIQUE INDEX IF NOT EXISTS uq_tb_wid ON telebirr_transactions (claimed_txn_id) WHERE status = 'Payout_Verified'`
     ];
-    for (const sql of idx) await pool.query(sql).catch(e => console.error('index skipped:', e.message));
+    for (const sql of idx) await pool.query(sql).catch((e) => console.error('index skipped:', e.message));
     const v = await pool.query("SELECT to_regclass('agent_deposits') AS r");
     if (!v.rows[0].r) {
         await pool.query(`CREATE VIEW agent_deposits AS
@@ -325,9 +512,10 @@ async function ensureSchema() {
             UNION ALL
             SELECT 'Telebirr'::text, id, amount, ref_no, sender_name, balance, status, created_at, agent_id
               FROM telebirr_transactions WHERE tx_type='Received' AND agent_id IS NOT NULL`)
-            .catch(e => console.error('view skipped:', e.message));
+            .catch((e) => console.error('view skipped:', e.message));
     }
-    console.log('schema ready');
+    await ensureWalletSchema();
+    console.log('schema ready (CBE, Telebirr, CBEBirr, eBirr-KAAFI, eBirr-COOPay, M-Pesa)');
 }
 
 // ================= RETENTION: daily rollup, then prune old rows =================
@@ -364,6 +552,11 @@ async function runAuditAndPrune(days = RETENTION_DAYS) {
                     [x.d, x.a, bank, x.i, x.o, x.atm, x.bill, x.n, x.bal]);
             }
         }
+        // Also prune old non-locked wallet rows
+        await client.query(
+            `DELETE FROM ${WT} WHERE created_at < NOW() - ($1 || ' days')::interval AND status <> 'Sent_Locked'`,
+            [String(days)]
+        ).catch(() => {});
         await client.query('COMMIT');
     } catch (e) { await client.query('ROLLBACK').catch(() => {}); console.error('prune error:', e.message); }
     finally { client.release(); }
@@ -378,7 +571,7 @@ function fetchHttpsBuffer(hostname, path, headers, port = 443, timeoutMs = 8000)
         const req = https.request({ hostname, port, path, method: 'GET', headers, rejectUnauthorized: false, timeout: timeoutMs }, (res) => {
             const chunks = [];
             let size = 0;
-            res.on('data', c => { if (size < 450000) { chunks.push(c); size += c.length; } });
+            res.on('data', (c) => { if (size < 450000) { chunks.push(c); size += c.length; } });
             res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
         });
         req.on('timeout', () => req.destroy(new Error('timeout')));
@@ -439,17 +632,15 @@ async function resolveFtNumber(v2, force = false) {
     let hit = null;
     for (const t of cbeTargets(v2)) { const x = await probeTarget(t); res.push(x); if (x.ft) { hit = x; break; } }
     if (hit) { ftHit.set(v2, hit.ft); trimMap(ftHit, 500); ftMiss.delete(v2); return hit.ft; }
-    console.error('FT resolve failed', v2, JSON.stringify(res.map(x => [x.name, x.status, x.detail || x.error || ''])));
+    console.error('FT resolve failed', v2, JSON.stringify(res.map((x) => [x.name, x.status, x.detail || x.error || ''])));
     ftMiss.set(v2, Date.now()); trimMap(ftMiss, 500);
     return null;
 }
 
-// Optional: if CBE_ACCOUNT_SUFFIXES (e.g. "12349427,56783141") is configured in Render,
-// verify an FT directly against CBE's branch receipt server (https://apps.cbe.com.et:100/?id=FT+ACCT8)
 function getConfiguredSuffixes() {
     const raw = str(process.env.CBE_ACCOUNT_SUFFIXES || process.env.CBE_ACCOUNTS || '');
     if (!raw) return [];
-    return raw.split(/[\s,;]+/).map(s => s.replace(/\D/g, '')).filter(s => s.length >= 8).map(s => s.slice(-8));
+    return raw.split(/[\s,;]+/).map((s) => s.replace(/\D/g, '')).filter((s) => s.length >= 8).map((s) => s.slice(-8));
 }
 function extractPdfText(buf) {
     if (!buf || buf.length < 20 || !buf.slice(0, 8).toString('latin1').startsWith('%PDF')) return '';
@@ -469,7 +660,7 @@ async function verifyFtViaBranchPdf(ft, expectedAmount, rawSms, isIncoming, expe
     const suffixes = getConfiguredSuffixes();
     if (!suffixes.length || !/^FT[A-Z0-9]{8,15}$/i.test(ft)) return null;
     const ownLast4 = extractOwnAccountLast4(rawSms, isIncoming);
-    const matches = ownLast4 ? suffixes.filter(s => s.endsWith(ownLast4)) : suffixes;
+    const matches = ownLast4 ? suffixes.filter((s) => s.endsWith(ownLast4)) : suffixes;
     const toTry = matches.length ? matches : suffixes.slice(0, 3);
     for (const s8 of toTry) {
         try {
@@ -533,8 +724,8 @@ async function resolvePending() {
             if (ft) await settleFt(r.id, ft, r.v2_code); else failed.push(r.id);
         });
         if (failed.length) await pool.query('UPDATE cbe_transactions SET resolve_attempts = resolve_attempts+1 WHERE id = ANY($1::int[])', [failed]);
-        const minAtt = Math.min(...rows.map(r => r.resolve_attempts || 0));
-        const maxBackoff = minAtt >= 12 ? 1800000 : 300000; // 30m once established stuck, 5m while fresh
+        const minAtt = Math.min(...rows.map((r) => r.resolve_attempts || 0));
+        const maxBackoff = minAtt >= 12 ? 1800000 : 300000;
         return { more: failed.length > 0 || rows.length === 12, delay: maxBackoff };
     } catch (e) { console.error('resolver:', e.message); return { more: true, delay: 300000 }; }
     finally { resolverBusy = false; }
@@ -573,7 +764,64 @@ async function roleOf(req) {
     return a ? { isOwner: false, agentId: a.id, name: a.name } : null;
 }
 
+// ================= WALLET HELPERS (merged directly — no separate wallets.js required) =================
+const walletNameScore = (reqName, cand) => {
+    let s = scoreName(reqName, cand);
+    if (String(cand || '').trim().split(/\s+/).length >= 2) s = Math.max(s, scoreName(cand, reqName) * 0.95);
+    return s;
+};
+const wTail = (s) => (String(s || '').match(/(\d+)\s*$/) || [, ''])[1];
+const wAcctMatch = (a, b) => { const x = wTail(a), y = wTail(b), n = Math.min(x.length, y.length, 4); return n >= 3 && x.slice(-n) === y.slice(-n); };
+const wWrap = (fn) => async (req, res, next) => {
+    try { await fn(req, res, next); }
+    catch (e) { console.error('wallets:', e.message); if (!res.headersSent) res.status(500).json({ status: 'Database_Error' }); }
+};
+const isCbeRefLike = (ref, text) => /^FT[A-Z0-9]{8,15}$/i.test(ref || '') || /\bv2-[A-Za-z0-9_-]{6,}/i.test(text || '');
+const W_NON_SQL = "('Airtime','Data','Bill')";
+
 // ================= 1. SMS WEBHOOK (GET or POST) =================
+// Wallet SMS interceptor (CBEBirr, eBirr-KAAFI, eBirr-COOPay, M-Pesa); CBE/Telebirr fall through
+const handleWalletWebhook = wWrap(async (req, res, next) => {
+    const q = { ...req.query, ...bodyOf(req) };
+    const message = q.message || q.raw_sms;
+    if (!message) return next();
+    const p = parseWalletSms(message, q.sender);
+    if (!p) return next();
+    const token = str(q.token);
+    let agent = null;
+    if (!isOwnerToken(token)) {
+        agent = await findAgentByToken(token);
+        if (!agent) return res.status(401).json({ status: 'Unauthorized' });
+    }
+    if (p.ignore) return res.json({ status: 'Ignored', reason: p.ignore, bank: p.label });
+    if (!p.ref) return res.json({ status: 'Ignored', reason: 'Missing Ref', bank: p.label });
+    if (!p.amount) return res.json({ status: 'Ignored', reason: 'Missing Amount', bank: p.label });
+    await ensureWalletSchema();
+    if (p.unknownDir) {   // unknown language: decide direction from the wallet's balance change
+        const lb = (await pool.query(`SELECT balance FROM ${WT} WHERE wallet=$1 AND balance IS NOT NULL ORDER BY id DESC LIMIT 1`, [p.wallet])).rows[0];
+        if (lb && p.balance !== null) {
+            const diff = p.balance - parseFloat(lb.balance);
+            if (Math.abs(diff - p.amount) < 0.02) { p.isIncoming = true; p.unknownDir = false; p.category = 'Received'; }
+            else if (diff < 0 && -diff >= p.amount - 0.02) { p.isOutgoing = true; p.unknownDir = false; p.category = 'Transfer'; }
+        }
+    }
+    if (!agent && p.isIncoming) agent = await findAgentByMsg(p.msg).catch(() => null);
+    const eligible = !W_NON_HB.includes(p.category) && !p.unknownDir;
+    const txType = p.unknownDir ? 'Unknown' : p.isIncoming ? 'Received' : 'Transferred';
+    const status = !eligible ? 'Audit_Only' : p.isIncoming ? 'Unused' : 'Sent_Locked';
+    const r = await pool.query(
+        `INSERT INTO ${WT} (wallet, provider, tx_type, sender_name, party_account, amount, fee, ref_no, raw_sms, status, category, balance, agent_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT DO NOTHING RETURNING id`,
+        [p.wallet, p.provider, txType, p.party, p.account, p.amount, p.fee, p.ref, p.msg, status, p.category, p.balance, agent ? agent.id : null]);
+    const base = { bank: p.label, provider: p.provider, type: txType, category: p.category, amount: p.amount, fee: p.fee, balance: p.balance,
+        party: p.party, party_account: p.account, agent: agent ? agent.name : 'Owner' };
+    if (!r.rows.length) return res.json({ status: 'Duplicate', ref: p.ref, ...base });
+    dropRecent(); maybePrune();
+    notify([p.ref]);
+    return res.json({ status: 'Saved', ref: p.ref, ...base });
+});
+
+// Main CBE & Telebirr webhook handler
 async function handleWebhook(req, res) {
     const q = { ...req.query, ...bodyOf(req) };
     const token = str(q.token);
@@ -623,13 +871,13 @@ async function handleWebhook(req, res) {
         const base = { bank: c.bank, type: txType, category, amount, balance, party, recipient_account: recipient, agent: agentLabel };
         if (!r.rows.length) return res.json({ status: 'Duplicate', ref: ref || v2, ...base });
         dropRecent(); maybePrune();
-        notify([ref, v2]);                                   // wakes any player waiting for this payment
+        notify([ref, v2]);
         if (c.isCbe && !ref && eligible) { scheduleResolve(2000); return res.json({ status: 'Saved', ref: null, resolving: true, v2, ...base }); }
         return res.json({ status: 'Saved', ref, ...base });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 }
-app.get('/webhook/sms', handleWebhook);
-app.post('/webhook/sms', handleWebhook);
+app.get('/webhook/sms', handleWalletWebhook, handleWebhook);
+app.post('/webhook/sms', handleWalletWebhook, handleWebhook);
 
 // ================= 2. DEPOSIT VERIFY =================
 async function claimDeposit(table, col, val, amount, by, txn) {
@@ -663,15 +911,13 @@ async function resolveAndBindPendingFt(ft, expected, txType, status, payerName) 
         if (got) await settleFt(r.id, got, r.v2_code).catch(() => {});
     });
 
-    // Re-check if the exact FT just resolved cleanly!
     const exact = await pool.query(`SELECT id FROM cbe_transactions WHERE ref_no=$1 LIMIT 1`, [ft]);
     if (exact.rows.length) return { resolved: true };
 
-    // Reload rows that are still unresolved after CBE probe
     const remaining = await pendingFtCandidates(expected, wideStart, wideEnd, txType, status);
     if (!remaining.length) return { resolved: false, reason: 'none' };
 
-    // 2. If CBE_ACCOUNT_SUFFIXES is set, verify directly via CBE official Branch PDF receipt (apps.cbe.com.et:100)
+    // 2. Branch PDF receipt verification (if CBE_ACCOUNT_SUFFIXES is set)
     if (getConfiguredSuffixes().length) {
         let bestRow = null;
         for (const r of remaining) {
@@ -687,25 +933,25 @@ async function resolveAndBindPendingFt(ft, expected, txType, status, payerName) 
         }
     }
 
-    // 3. Smart FT-date + unique-amount fallback when CBE receipt server returns HTTP 500
+    // 3. Smart FT-date + unique-amount fallback when CBE receipt API returns HTTP 500
     if (!ALLOW_AMOUNT_MATCH) return { resolved: false, reason: 'amount_match_off', pendingCount: remaining.length };
     if (!ftInfo) {
-        const narrow = remaining.filter(r => Date.now() - new Date(r.created_at).getTime() <= 3600000);
+        const narrow = remaining.filter((r) => Date.now() - new Date(r.created_at).getTime() <= 3600000);
         if (narrow.length !== 1) return { resolved: false, reason: narrow.length > 1 ? 'ambiguous' : 'none', pendingCount: narrow.length };
         try { await pool.query('UPDATE cbe_transactions SET ref_no=$1 WHERE id=$2 AND ref_no IS NULL', [ft, narrow[0].id]); dropRecent(); return { resolved: true, method: 'amount_narrow' }; }
         catch (e) { if (e.code === '23505') return { resolved: true }; throw e; }
     }
 
     const cutoffMs = Date.now() - AMOUNT_MATCH_HOURS * 3600000;
-    const recent = remaining.filter(r => new Date(r.created_at).getTime() >= cutoffMs);
+    const recent = remaining.filter((r) => new Date(r.created_at).getTime() >= cutoffMs);
     if (!recent.length) return { resolved: false, reason: 'expired', pendingCount: remaining.length };
 
     const coreMs0 = new Date(ftInfo.coreStart).getTime(), coreMs1 = new Date(ftInfo.coreEnd).getTime();
-    const core = recent.filter(r => { const t = new Date(r.created_at).getTime(); return t >= coreMs0 && t <= coreMs1; });
+    const core = recent.filter((r) => { const t = new Date(r.created_at).getTime(); return t >= coreMs0 && t <= coreMs1; });
     let poolCands = core.length ? core : recent;
 
     if (payerName && poolCands.length > 1) {
-        const named = poolCands.filter(r => scoreName(payerName, r.sender_name) >= MIN_SCORE);
+        const named = poolCands.filter((r) => scoreName(payerName, r.sender_name) >= MIN_SCORE);
         if (named.length === 1) poolCands = named;
     }
 
@@ -771,7 +1017,50 @@ async function tryDeposit(inp, expected, by, txn, payerName) {
     }
     return { why: await whyNot(table, col, val, bank, expected), keys: [inp.value, val] };
 }
-app.get('/api/verify', async (req, res) => {
+
+// Wallet deposit verify interceptor
+const handleWalletVerify = wWrap(async (req, res, next) => {
+    if (isMainBank(req.query.wallet) || isMainBank(req.query.bank)) return next();
+    if (!authVerify(req, res)) return;
+    const text = str(req.query.sms || req.query.text || req.query.ref);
+    const ref = refFrom(text);
+    if (!ref) return next();
+    const parsed = text.length > 30 ? parseWalletSms(text) : null;
+    const wf = walletList(req.query.wallet || req.query.bank) || (parsed ? [parsed.wallet] : null);
+    if (!wf && isCbeRefLike(ref, text)) return next();   // skip wallet table for obvious CBE FT/v2 codes
+    let expected = parseFloat(req.query.amount);
+    if (isNaN(expected) && parsed && parsed.amount) expected = parsed.amount;
+    if (isNaN(expected) || expected <= 0) return next();
+    await ensureWalletSchema();
+    const find = async () => (await pool.query(
+        `SELECT * FROM ${WT} WHERE ref_no=$1 ${wf ? 'AND wallet = ANY($2::text[])' : ''} ORDER BY id DESC LIMIT 1`,
+        wf ? [ref, wf] : [ref]
+    )).rows[0];
+    let row = await find();
+    if (!row && wf) {
+        const w = req.query.wait !== undefined ? clamp(parseInt(req.query.wait) || 0, 0, 20) : VERIFY_WAIT;
+        if (await waitFor([ref], w * 1000)) row = await find();
+    }
+    if (!row) return wf ? res.json({ status: 'Pending', bank: walletLabelOf(wf) }) : next();
+    const by = str(req.query.username || req.query.claimed_by).slice(0, 100) || null;
+    const txn = str(req.query.txn_id || req.query.claimed_txn_id).slice(0, 100) || null;
+    const bank = WALLETS[row.wallet];
+    const u = await pool.query(
+        `UPDATE ${WT} SET status='Used', claimed_by=$3, claimed_txn_id=$4, claimed_at=NOW()
+         WHERE id=$1 AND tx_type='Received' AND status='Unused' AND COALESCE(category,'Received') NOT IN ${W_NON_SQL} AND ABS(amount-$2) < 0.01
+         RETURNING amount, ref_no, sender_name, agent_id`, [row.id, expected, by, txn]);
+    if (u.rows.length) {
+        dropRecent();
+        const x = u.rows[0], nm = await nameMap();
+        return res.json({ status: 'Verified', bank, wallet: row.wallet, amount: parseFloat(x.amount), ref_no: x.ref_no, from_to: x.sender_name,
+            agent: nm(x.agent_id), agent_id: x.agent_id || null, claimed_by: by });
+    }
+    if (row.tx_type !== 'Received' || W_NON_HB.includes(row.category)) return res.json({ status: 'Invalid_Transaction_Type', bank });
+    if (row.status !== 'Unused') return res.json({ status: 'AlreadyUsed', bank });
+    return res.json({ status: 'InvalidAmount', expected, actual: parseFloat(row.amount), bank });
+});
+
+app.get('/api/verify', handleWalletVerify, async (req, res) => {
     if (!authVerify(req, res)) return;
     const inp = parseVerifyInput(req.query.ref, req.query.sms || req.query.text);
     if (!inp) return res.json({ status: 'Missing_Ref' });
@@ -817,12 +1106,90 @@ async function lockPayout(table, id, wid, by) {
 }
 function allSameRecipient(rows) {
     if (!rows || rows.length <= 1) return false;
-    const accts = rows.map(r => last4(r.recipient_account)).filter(Boolean);
-    const names = rows.map(r => String(r.sender_name || '').toLowerCase().replace(/\s+/g, ' ').trim()).filter(Boolean);
+    const accts = rows.map((r) => last4(r.recipient_account)).filter(Boolean);
+    const names = rows.map((r) => String(r.sender_name || '').toLowerCase().replace(/\s+/g, ' ').trim()).filter(Boolean);
     const sameAcct = accts.length === rows.length && new Set(accts).size === 1;
     const sameName = names.length === rows.length && new Set(names).size === 1;
     return sameAcct || sameName;
 }
+
+const handleWalletWithdrawal = (lock) => wWrap(async (req, res, next) => {
+    const q0 = { ...req.query, ...bodyOf(req) };
+    if (isMainBank(q0.wallet) || isMainBank(q0.bank)) return next();
+    if (!authVerify(req, res)) return;
+    const expected = parseFloat(q0.amount);
+    if (!(expected > 0)) return next();
+    const ref = refFrom(q0.ref), name = str(q0.name || q0.customer_name || q0.full_name || q0.recipient_name);
+    const account = str(q0.account || q0.recipient || q0.phone);
+    const wid = str(q0.withdrawal_id || q0.txn_id).slice(0, 100) || null;
+    const by = str(q0.processed_by || q0.username || q0.claimed_by).slice(0, 100) || null;
+    const wf = walletList(q0.wallet || q0.bank);
+    if (!ref && !wf) return next();
+    if (!wf && ref && isCbeRefLike(ref, q0.ref)) return next();
+    await ensureWalletSchema();
+    if (wid) {
+        for (const t of ['cbe_transactions', 'telebirr_transactions']) {
+            const x = await pool.query(`SELECT 1 FROM ${t} WHERE claimed_txn_id=$1 AND status='Payout_Verified' LIMIT 1`, [wid]);
+            if (x.rows.length) return next();
+        }
+    }
+    const nm = await nameMap();
+    const body = (status, u, extra) => ({ status, bank: WALLETS[u.wallet], wallet: u.wallet, amount: parseFloat(u.amount), ref_no: u.ref_no, party: u.sender_name,
+        agent: nm(u.agent_id), recipient_account: u.party_account || null, claimed_txn_id: u.claimed_txn_id || wid, ...extra });
+    if (wid) {
+        const p = await pool.query(`SELECT * FROM ${WT} WHERE claimed_txn_id=$1 AND status='Payout_Verified' LIMIT 1`, [wid]);
+        if (p.rows.length) return res.json(body('Payout_Verified', p.rows[0], { already_verified: true }));
+    }
+    let target = null;
+    if (ref) {
+        const f = await pool.query(`SELECT * FROM ${WT} WHERE ref_no=$1 ${wf ? 'AND wallet = ANY($2::text[])' : ''} ORDER BY id DESC LIMIT 1`, wf ? [ref, wf] : [ref]);
+        if (!f.rows.length) return wf ? res.json({ status: 'Not_Found', bank: walletLabelOf(wf) }) : next();
+        const row = f.rows[0], bank = WALLETS[row.wallet];
+        if (W_NON_HB.includes(row.category) || row.tx_type !== 'Transferred') return res.json({ status: 'Invalid_Transaction_Type', bank });
+        if (Math.abs(parseFloat(row.amount) - expected) >= 0.01) return res.json({ status: 'InvalidAmount', expected, actual: parseFloat(row.amount), bank });
+        if (row.status === 'Payout_Verified') return res.json({ status: 'AlreadyVerified', bank, ref_no: row.ref_no, claimed_txn_id: row.claimed_txn_id });
+        if (row.status !== 'Sent_Locked') return res.json({ status: 'Invalid_Status', actual_status: row.status, bank });
+        target = { row, score: 1 };
+    } else {
+        if (!name && !account) return res.json({ status: 'Missing_Params', message: 'Provide ref OR name/account + amount' });
+        const hours = clamp(parseInt(q0.hours) || 72, 1, 720), agentF = q0.agent_id ? parseInt(q0.agent_id, 10) : null;
+        const params = [expected, String(hours), wf];
+        let extra = '';
+        if (agentF !== null && !isNaN(agentF)) { params.push(agentF); extra = 'AND agent_id=$4'; }
+        const r = await pool.query(`SELECT * FROM ${WT} WHERE status='Sent_Locked' AND tx_type='Transferred' AND wallet = ANY($3::text[]) AND ABS(amount-$1) < 0.01
+            AND created_at >= NOW() - ($2 || ' hours')::interval ${extra} ORDER BY id DESC LIMIT 25`, params);
+        const cands = [];
+        for (const row of r.rows) {
+            let score = name ? walletNameScore(name, row.sender_name) : 0;
+            if (account && row.party_account) score = wAcctMatch(account, row.party_account) ? Math.min(1, (score || 0.8) + 0.2) : 0;
+            else if (account && !name) score = 0;
+            if (score >= MIN_SCORE) cands.push({ row, score });
+        }
+        if (!cands.length) return res.json({ status: 'Not_Found', amount: expected, looked_for_name: name || null, bank: walletLabelOf(wf) });
+        const ts = (x) => new Date(x.row.created_at).getTime();
+        cands.sort((a, b) => b.score - a.score || ts(b) - ts(a) || b.row.id - a.row.id);
+        let top = cands.filter((x) => cands[0].score - x.score < 0.05);
+        if (top.length > 1) {
+            const names = new Set(top.map((x) => String(x.row.sender_name || '').toLowerCase().replace(/\s+/g, ' ').trim()));
+            if (names.size === 1) top = [top[0]];
+            else return res.json({ status: 'Ambiguous', count: top.length, refs: top.slice(0, 5).map((x) => x.row.ref_no) });
+        }
+        target = top[0];
+    }
+    const sc = Number(target.score.toFixed(2));
+    if (!lock) return res.json(body('Match_Found', target.row, { match_score: sc }));
+    try {
+        const u = await pool.query(`UPDATE ${WT} SET status='Payout_Verified', claimed_txn_id=$2, claimed_by=$3, claimed_at=NOW()
+            WHERE id=$1 AND tx_type='Transferred' AND status='Sent_Locked' RETURNING *`, [target.row.id, wid, by]);
+        if (!u.rows.length) return res.json({ status: 'System_Busy', message: 'Payout was claimed concurrently; retry' });
+        dropRecent();
+        return res.json(body('Payout_Verified', u.rows[0], { match_score: sc }));
+    } catch (e) {
+        if (e.code === '23505') return res.json({ status: 'AlreadyVerified', bank: WALLETS[target.row.wallet] });
+        throw e;
+    }
+});
+
 async function handleWithdrawal(req, res, lock) {
     if (!authVerify(req, res)) return;
     const q = { ...req.query, ...bodyOf(req) };
@@ -842,12 +1209,12 @@ async function handleWithdrawal(req, res, lock) {
         const body = (status, bank, u, extra) => ({ status, bank, amount: parseFloat(u.amount), ref_no: u.ref_no, party: u.sender_name,
             agent: nm(u.agent_id), recipient_account: u.recipient_account || null, claimed_txn_id: u.claimed_txn_id || wid, ...extra });
 
-        if (wid) for (const [bn, t] of BANKS) {   // same withdrawal asked twice -> same answer
+        if (wid) for (const [bn, t] of BANKS) {
             const p = await pool.query(`SELECT amount, ref_no, sender_name, agent_id, recipient_account, claimed_txn_id FROM ${t} WHERE claimed_txn_id=$1 AND status='Payout_Verified' LIMIT 1`, [wid]);
             if (p.rows.length) return res.json(body('Payout_Verified', bn, p.rows[0], { already_verified: true }));
         }
 
-        let target = null;   // { table, bank, row, score }
+        let target = null;
         if (ref) {
             const inp = parseVerifyInput(ref, null);
             if (!inp) return res.json({ status: 'Missing_Ref' });
@@ -885,15 +1252,15 @@ async function handleWithdrawal(req, res, lock) {
             }
             if (!cands.length) return res.json({ status: 'Not_Found', amount: expected, looked_for_name: name || null });
             const ts = (x) => (x.row.created_at ? new Date(x.row.created_at).getTime() : 0);
-            cands.sort((a, b) => b.score - a.score || ts(b) - ts(a) || b.row.id - a.row.id);   // best score, then newest
-            let top = cands.filter(x => cands[0].score - x.score < 0.05);
+            cands.sort((a, b) => b.score - a.score || ts(b) - ts(a) || b.row.id - a.row.id);
+            let top = cands.filter((x) => cands[0].score - x.score < 0.05);
             if (sinceMs) {
-                const recent = top.filter(x => !x.row.created_at || ts(x) >= sinceMs - 120000);
+                const recent = top.filter((x) => !x.row.created_at || ts(x) >= sinceMs - 120000);
                 if (recent.length) top = recent;
             }
             if (top.length > 1) {
-                if ((name || account) && allSameRecipient(top.map(x => x.row))) top = [top[0]];   // same person: take the newest
-                else return res.json({ status: 'Ambiguous', count: top.length, refs: top.slice(0, 5).map(x => x.row.ref_no) });
+                if ((name || account) && allSameRecipient(top.map((x) => x.row))) top = [top[0]];
+                else return res.json({ status: 'Ambiguous', count: top.length, refs: top.slice(0, 5).map((x) => x.row.ref_no) });
             }
             target = top[0];
         }
@@ -906,10 +1273,10 @@ async function handleWithdrawal(req, res, lock) {
         return res.json(body('Payout_Verified', target.bank, u, { match_score: Number(target.score.toFixed(2)) }));
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 }
-app.get('/api/verify-withdrawal', (req, res) => handleWithdrawal(req, res, true));
-app.post('/api/verify-withdrawal', (req, res) => handleWithdrawal(req, res, true));
-app.post('/api/withdrawal-request', (req, res) => handleWithdrawal(req, res, true));
-app.get('/api/check-withdrawal', (req, res) => handleWithdrawal(req, res, false));
+app.get('/api/verify-withdrawal', handleWalletWithdrawal(true), (req, res) => handleWithdrawal(req, res, true));
+app.post('/api/verify-withdrawal', handleWalletWithdrawal(true), (req, res) => handleWithdrawal(req, res, true));
+app.post('/api/withdrawal-request', handleWalletWithdrawal(true), (req, res) => handleWithdrawal(req, res, true));
+app.get('/api/check-withdrawal', handleWalletWithdrawal(false), (req, res) => handleWithdrawal(req, res, false));
 
 // ================= 4. RECENT / CHECK (owner sees all, agent sees own) =================
 async function pendingForFtDate(ft, amountOpt, agentIdOpt) {
@@ -949,7 +1316,27 @@ async function locate(inp, liveRetry = false, amountOpt = 0) {
     }
     return o;
 }
-app.get('/api/check', async (req, res) => {
+
+const handleWalletCheck = wWrap(async (req, res, next) => {
+    const role = await roleOf(req).catch(() => null);
+    if (!role) return next();
+    const raw = str(req.query.sms || req.query.text || req.query.ref);
+    const ref = refFrom(raw);
+    if (!ref || isCbeRefLike(ref, raw)) return next();
+    await ensureWalletSchema();
+    const r = await pool.query(
+        `SELECT * FROM ${WT} WHERE ref_no=$1 ${role.isOwner ? '' : 'AND agent_id=$2'} ORDER BY id DESC LIMIT 1`,
+        role.isOwner ? [ref] : [ref, role.agentId]
+    );
+    if (!r.rows.length) return next();
+    const x = r.rows[0], nm = await nameMap();
+    return res.json({ status: 'Found', bank: WALLETS[x.wallet], wallet: x.wallet, provider: x.provider, type: x.tx_type, amount: parseFloat(x.amount),
+        fee: x.fee != null ? parseFloat(x.fee) : null, ref_no: x.ref_no, party: x.sender_name, party_account: x.party_account, usage: x.status,
+        category: x.category, balance: x.balance != null ? parseFloat(x.balance) : null, created_at: x.created_at, agent_id: x.agent_id || null,
+        agent: nm(x.agent_id), claimed_by: x.claimed_by, claimed_txn_id: x.claimed_txn_id, claimed_at: x.claimed_at });
+});
+
+app.get('/api/check', handleWalletCheck, async (req, res) => {
     const role = await roleOf(req).catch(() => null);
     if (!role) return res.status(401).json({ status: 'Unauthorized' });
     const inp = parseVerifyInput(req.query.ref, req.query.sms || req.query.text);
@@ -964,7 +1351,7 @@ app.get('/api/check', async (req, res) => {
             if (t.bank === 'CBE' && inp.type === 'ft') {
                 const cands = await pendingForFtDate(inp.value, isNaN(wantAmt) ? 0 : wantAmt, role.isOwner ? null : role.agentId);
                 if (cands.length) {
-                    extra.pending_candidates = cands.map(c => ({
+                    extra.pending_candidates = cands.map((c) => ({
                         id: c.id, type: c.tx_type, amount: parseFloat(c.amount), party: c.sender_name,
                         usage: c.status, v2_code: c.v2_code, created_at: c.created_at
                     }));
@@ -984,6 +1371,7 @@ app.get('/api/check', async (req, res) => {
         });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
+
 app.get('/api/recent', async (req, res) => {
     const role = await roleOf(req).catch(() => null);
     if (!role) return res.status(401).json({ status: 'Unauthorized' });
@@ -992,28 +1380,262 @@ app.get('/api/recent', async (req, res) => {
     const hit = recentCache.get(key);
     if (hit && Date.now() - hit.at < 8000) return res.json(hit.payload);
     try {
+        await ensureWalletSchema();
         const nm = await nameMap();
         const cols = 'id, tx_type, amount, ref_no, sender_name, status, category, balance, agent_id, claimed_by, claimed_txn_id, claimed_at, recipient_account, created_at';
         const where = role.isOwner ? '' : 'WHERE agent_id=$2', params = role.isOwner ? [n] : [n, role.agentId];
-        const [c, t] = await Promise.all([
+        const [c, t, w] = await Promise.all([
             pool.query(`SELECT ${cols}, v2_code, resolve_attempts FROM cbe_transactions ${where} ORDER BY id DESC LIMIT $1`, params),
-            pool.query(`SELECT ${cols} FROM telebirr_transactions ${where} ORDER BY id DESC LIMIT $1`, params)
+            pool.query(`SELECT ${cols} FROM telebirr_transactions ${where} ORDER BY id DESC LIMIT $1`, params),
+            pool.query(`SELECT id, wallet, provider, tx_type, amount, fee, ref_no, sender_name, party_account, status, category, balance, agent_id, claimed_by, claimed_txn_id, claimed_at, created_at FROM ${WT} ${where} ORDER BY id DESC LIMIT $1`, params)
         ]);
-        const dec = (rows, bank) => rows.map(r => ({ ...r, bank, usage: r.status, agent: nm(r.agent_id) }));
-        const payload = { status: 'OK', role: role.name, agent: role.name, cbe: dec(c.rows, 'CBE'), telebirr: dec(t.rows, 'Telebirr') };
+        const dec = (rows, bank) => rows.map((r) => ({ ...r, bank, usage: r.status, agent: nm(r.agent_id) }));
+        const wallets = w.rows.map((x) => ({ ...x, bank: WALLETS[x.wallet], usage: x.status, agent: nm(x.agent_id) }));
+        const payload = { status: 'OK', role: role.name, agent: role.name, cbe: dec(c.rows, 'CBE'), telebirr: dec(t.rows, 'Telebirr'), wallets };
         recentCache.set(key, { at: Date.now(), payload }); trimMap(recentCache, 50);
         return res.json(payload);
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
 
-// ================= 5. ADMIN (SECRET_TOKEN) =================
-// "Why didn't this deposit verify?"  /api/why?token=SECRET&ref=REF&amount=150
+// ================= 5. AK FINANCE GEMINI AI PROXY (/api/ai/*) =================
+// Keeps GEMINI_API_KEY strictly on the server. Uses @google/genai Interactions API (store: false).
+const AI_CHAT_AND_PARSER_MODELS = [
+    { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Default · Fast)', group: 'Gemini 4 Series', tier: 'standard', description: 'Recommended default for fast ledger Q&A and Ethiopian SMS parsing.' },
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon / Pro (Complex · Paid Key)', group: 'Gemini 4 Series', tier: 'paid', description: 'High-accuracy multi-bank reasoning and reconciliation.' },
+    { id: 'gemini-4-argon', label: 'Gemini 4 Argon (Advanced · Paid Key)', group: 'Gemini 4 Series', tier: 'paid', description: 'Advanced Gemini 4 reasoning tier.' },
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Deep Reasoning · Paid Key)', group: 'Gemini 4 Series', tier: 'paid', description: 'Deep audit & complex multi-step financial analysis.' },
+    { id: 'gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite (Lightweight)', group: 'Gemini 3.1 Series', tier: 'standard', description: 'Low-latency lightweight SMS classification.' },
+    { id: 'gemini-3.1-pro-preview', label: 'Gemini 3.1 Pro Preview', group: 'Gemini 3.1 Series', tier: 'standard', description: 'Preview multimodal & complex text reasoning model.' },
+    { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', group: 'Gemini 2.5 Series', tier: 'standard', description: 'Stable reasoning & structured JSON extraction.' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', group: 'Gemini 2.5 Series', tier: 'standard', description: 'Stable balanced speed & accuracy.' },
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', group: 'Gemini 2.5 Series', tier: 'standard', description: 'Compact high-throughput Gemini 2.5 variant.' }
+];
+const ALLOWED_AI_MODELS = new Set(AI_CHAT_AND_PARSER_MODELS.map((m) => m.id));
+function resolveAiModel(requested) {
+    const m = str(requested);
+    return ALLOWED_AI_MODELS.has(m) ? m : 'gemini-4-hydrogen';
+}
+
+let cachedGenAiPkg = undefined;
+function loadGenAiSdk() {
+    if (cachedGenAiPkg !== undefined) return cachedGenAiPkg;
+    try { cachedGenAiPkg = require('@google/genai'); }
+    catch (_) { cachedGenAiPkg = null; }
+    return cachedGenAiPkg;
+}
+let cachedAiClient = null;
+let cachedAiKey = '';
+function getAiClient() {
+    const apiKey = str(process.env.GEMINI_API_KEY);
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+    const sdk = loadGenAiSdk();
+    if (!sdk || typeof sdk.GoogleGenAI !== 'function') return null;
+    if (!cachedAiClient || cachedAiKey !== apiKey) {
+        cachedAiClient = new sdk.GoogleGenAI({
+            apiKey,
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+        });
+        cachedAiKey = apiKey;
+    }
+    return cachedAiClient;
+}
+function aiConfigError() {
+    if (!str(process.env.GEMINI_API_KEY) || str(process.env.GEMINI_API_KEY) === 'MY_GEMINI_API_KEY') {
+        return 'GEMINI_API_KEY is not configured on the verify server. Add it in Render > Environment.';
+    }
+    if (!loadGenAiSdk()) {
+        return '@google/genai package is not installed on the verify server. Add it to package.json and redeploy.';
+    }
+    return null;
+}
+
+// Simple per-IP rate limiter for AI endpoints (30 requests/minute)
+const aiHits = new Map();
+function checkAiRateLimit(req, res) {
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+    const now = Date.now();
+    const entry = aiHits.get(ip);
+    if (!entry || now - entry.start > 60000) {
+        aiHits.set(ip, { start: now, count: 1 });
+        trimMap(aiHits, 500);
+        return true;
+    }
+    if (entry.count >= 30) {
+        res.status(429).json({ error: 'Too many AI requests. Please wait a minute and try again.', configured: true });
+        return false;
+    }
+    entry.count++;
+    return true;
+}
+async function checkAiAuth(req, res) {
+    if (!REQUIRE_AI_TOKEN) return true;
+    const t = tokenOf(req) || String(req.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+    if (isOwnerToken(t)) return true;
+    const agent = await findAgentByToken(t).catch(() => null);
+    if (agent) return true;
+    res.status(401).json({ error: 'Unauthorized: valid verify token required for /api/ai.', configured: !!getAiClient() });
+    return false;
+}
+function mapGeminiError(err) {
+    const msg = err instanceof Error ? err.message : 'Gemini AI request failed';
+    if (/API_KEY_INVALID|PERMISSION_DENIED|\b403\b/i.test(msg)) {
+        return { code: 403, message: 'Gemini API key was rejected. Check GEMINI_API_KEY in Render > Environment.' };
+    }
+    if (/RESOURCE_EXHAUSTED|\b429\b/i.test(msg)) {
+        return { code: 429, message: 'Gemini quota exceeded or this model requires a paid API key.' };
+    }
+    if (/NOT_FOUND|\b404\b/i.test(msg)) {
+        return { code: 404, message: `Selected Gemini model was not found: ${msg}` };
+    }
+    return { code: 500, message: msg };
+}
+
+// GET /api/ai/status (never exposes GEMINI_API_KEY)
+app.get('/api/ai/status', (_req, res) => {
+    const sdkInstalled = !!loadGenAiSdk();
+    const configured = !!getAiClient();
+    res.json({
+        configured,
+        sdkInstalled,
+        tokenRequired: REQUIRE_AI_TOKEN,
+        defaultModel: 'gemini-4-hydrogen',
+        availableModels: AI_CHAT_AND_PARSER_MODELS
+    });
+});
+
+// POST /api/ai/chat (Ejeta AI financial assistant inside Ak Finance)
+app.post('/api/ai/chat', async (req, res) => {
+    if (!(await checkAiAuth(req, res))) return;
+    if (!checkAiRateLimit(req, res)) return;
+    const ai = getAiClient();
+    if (!ai) return res.status(503).json({ error: aiConfigError(), configured: false });
+
+    const { question, summaryContext, language, model } = bodyOf(req);
+    if (typeof question !== 'string' || !question.trim()) {
+        return res.status(400).json({ error: 'Question is required.' });
+    }
+    const cleanQ = question.trim().slice(0, 4000);
+    const chosenModel = resolveAiModel(model);
+    const langHint = language === 'am'
+        ? 'Respond in clear Amharic (with ETB figures).'
+        : 'Respond in crisp, concise English (with ETB figures).';
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: chosenModel,
+            input: `User question: ${cleanQ}\n\nLocal ledger summary JSON:\n${JSON.stringify(summaryContext || {}, null, 2)}`,
+            system_instruction: `You are Ejeta AI inside Ak Finance, an Ethiopian business payment & SMS ledger workspace. Answer ONLY from the provided local ledger summary JSON and Ethiopian banking knowledge (CBE, Telebirr, CBE Birr, eBirr-KAAFI, COOPay eBirr, M-Pesa, Awash, BOA, Dashen, Zemen, Siinqee, Wegagen). Never invent transaction numbers or amounts not present in the context. ${langHint}`,
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                    type: 'object',
+                    properties: {
+                        title: { type: 'string' },
+                        mainFigure: { type: 'string' },
+                        answer: { type: 'string' },
+                        highlights: {
+                            type: 'array',
+                            items: {
+                                type: 'object',
+                                properties: {
+                                    label: { type: 'string' },
+                                    value: { type: 'string' }
+                                },
+                                required: ['label', 'value']
+                            }
+                        }
+                    },
+                    required: ['title', 'mainFigure', 'answer']
+                }
+            },
+            store: false
+        });
+
+        const parsed = JSON.parse(String(interaction.output_text || '{}').trim() || '{}');
+        return res.json({ ok: true, model: chosenModel, ...parsed });
+    } catch (err) {
+        const e = mapGeminiError(err);
+        console.error('ai chat error:', e.message);
+        return res.status(e.code).json({ error: e.message, configured: true });
+    }
+});
+
+// POST /api/ai/parse-sms (AI fallback parser for unrecognized/complex Ethiopian bank & wallet SMS)
+app.post('/api/ai/parse-sms', async (req, res) => {
+    if (!(await checkAiAuth(req, res))) return;
+    if (!checkAiRateLimit(req, res)) return;
+    const ai = getAiClient();
+    if (!ai) return res.status(503).json({ error: aiConfigError(), configured: false });
+
+    const { sender, message, model } = bodyOf(req);
+    if (typeof message !== 'string' || !message.trim()) {
+        return res.status(400).json({ error: 'SMS message text is required.' });
+    }
+    const chosenModel = resolveAiModel(model);
+
+    try {
+        const interaction = await ai.interactions.create({
+            model: chosenModel,
+            input: `SMS Sender: ${str(sender || 'Unknown').slice(0, 80)}\nSMS Body: ${message.trim().slice(0, 4000)}`,
+            system_instruction: `Extract structured Ethiopian bank or mobile money transaction fields from this SMS (English, Amharic, or Afaan Oromo).
+Rules:
+- Distinguish CBE Birr, eBirr (KAAFI), COOPay eBirr, M-Pesa, Telebirr, CBE, and other Ethiopian banks by message content first (receipt URLs/wording), not sender alone.
+- Distinguish executed ATM withdrawals ("request to withdraw ETB X ... is successfully completed" -> type="sent", category="atm-card") from pre-withdrawal ATM secret code OTP notices ("ATM withdrawal secret code is ... please use before ..." -> isAlert=true, type="unknown", category="alert", amount=0).
+- Ignore VAT/Service charge/bundle promo ads when determining main amount; report fee separately.
+- Only CBE uses FT numbers; Telebirr and wallets use transaction IDs / receipt links.`,
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                    type: 'object',
+                    properties: {
+                        bank: { type: 'string' },
+                        type: { type: 'string', enum: ['received', 'sent', 'unknown'] },
+                        category: { type: 'string', enum: ['received', 'transfer', 'airtime', 'data', 'payment', 'bill', 'cash', 'atm-card', 'alert', 'other'] },
+                        amount: { type: 'number' },
+                        fee: { type: 'number' },
+                        balance: { type: 'number' },
+                        counterparty: { type: 'string' },
+                        reference: { type: 'string' },
+                        receiptUrl: { type: 'string' },
+                        isAlert: { type: 'boolean' }
+                    },
+                    required: ['bank', 'type', 'category', 'amount', 'counterparty', 'isAlert']
+                }
+            },
+            store: false
+        });
+
+        const parsed = JSON.parse(String(interaction.output_text || '{}').trim() || '{}');
+        return res.json({ ok: true, model: chosenModel, parsed });
+    } catch (err) {
+        const e = mapGeminiError(err);
+        console.error('ai parse-sms error:', e.message);
+        return res.status(e.code).json({ error: e.message, configured: true });
+    }
+});
+
+// ================= 6. ADMIN (SECRET_TOKEN) =================
 app.get('/api/why', async (req, res) => {
     if (!authAdmin(req, res)) return;
     const inp = parseVerifyInput(req.query.ref, req.query.sms || req.query.text);
     if (!inp) return res.json({ status: 'Missing_Ref' });
     const want = parseFloat(req.query.amount);
     try {
+        // Also check wallet_transactions when ref is not an FT/v2 code
+        const rawRef = str(req.query.sms || req.query.text || req.query.ref);
+        const wRef = refFrom(rawRef);
+        if (wRef && !isCbeRefLike(wRef, rawRef)) {
+            await ensureWalletSchema();
+            const wr = await pool.query(`SELECT wallet, provider, tx_type, status, category, amount, ref_no, agent_id, claimed_by, created_at FROM ${WT} WHERE ref_no=$1 ORDER BY id DESC LIMIT 1`, [wRef]);
+            if (wr.rows.length) {
+                const wx = wr.rows[0];
+                return res.json({ status: 'SmsFound', bank: WALLETS[wx.wallet], row: wx, checks: {
+                    is_received: wx.tx_type === 'Received', unused: wx.status === 'Unused', ref_ready: !!wx.ref_no,
+                    eligible_category: !W_NON_HB.includes(wx.category), amount_matches: isNaN(want) ? 'amount not given' : Math.abs(parseFloat(wx.amount) - want) < 0.01 } });
+            }
+        }
         const t = await locate(inp, true, isNaN(want) ? 0 : want);
         const r = await pool.query(`SELECT tx_type, status, category, amount, ref_no, v2_code, agent_id, claimed_by, created_at FROM ${t.table} WHERE ${t.col}=$1 LIMIT 1`, [t.val]);
         if (!r.rows.length) {
@@ -1021,7 +1643,7 @@ app.get('/api/why', async (req, res) => {
                 const cands = await pendingForFtDate(inp.value, isNaN(want) ? 0 : want, null);
                 if (cands.length) {
                     return res.json({ status: 'Pending_FT_Resolve', bank: 'CBE', looked_for: t.val,
-                        pending_candidates: cands.map(c => ({ id: c.id, tx_type: c.tx_type, amount: parseFloat(c.amount), sender_name: c.sender_name, status: c.status, v2_code: c.v2_code, created_at: c.created_at })),
+                        pending_candidates: cands.map((c) => ({ id: c.id, tx_type: c.tx_type, amount: parseFloat(c.amount), sender_name: c.sender_name, status: c.status, v2_code: c.v2_code, created_at: c.created_at })),
                         hint: 'SMS arrived with v2 link, but CBE receipt API returned HTTP 500. /api/verify auto-matches by FT date + amount, or bind manually via /api/cbe/resolve.' });
                 }
             }
@@ -1112,7 +1734,6 @@ app.get('/api/cbe/resolve', async (req, res) => {
         return res.json({ status: await settleFt(r.rows[0].id, ft, normV2(m[0])), ref_no: ft });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
-// why can't the server read the FT?  /api/cbe/debug?token=SECRET&v2=v2-xxxx  (shows CBE's HTTP status per endpoint)
 app.get('/api/cbe/debug', async (req, res) => {
     if (!authAdmin(req, res)) return;
     const m = str(req.query.v2).match(/v2-[A-Za-z0-9_-]+/i);
@@ -1134,11 +1755,11 @@ app.get('/api/cbe/pending', async (req, res) => {
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
 
-// ================= CBE "FT NOT FOUND" ALERTS (additive: reads DB, only /retry touches resolve_attempts) =================
+// ================= CBE "FT NOT FOUND" TELEGRAM ALERTS =================
 const ALERT_BOT = process.env.ALERT_BOT_TOKEN || '', ALERT_CHAT = process.env.ALERT_CHAT_ID || '';
-const ALERT_AFTER_MIN = clamp(parseInt(process.env.ALERT_AFTER_MIN) || 10, 1, 1440);   // alert when FT still missing after N minutes
-const ALERT_EVERY_MIN = clamp(parseInt(process.env.ALERT_EVERY_MIN) || 5, 1, 60);      // how often the checker runs
-const ALERT_WINDOW_DAYS = clamp(parseInt(process.env.ALERT_WINDOW_DAYS) || 3, 1, 30);  // how far back to look
+const ALERT_AFTER_MIN = clamp(parseInt(process.env.ALERT_AFTER_MIN) || 10, 1, 1440);
+const ALERT_EVERY_MIN = clamp(parseInt(process.env.ALERT_EVERY_MIN) || 5, 1, 60);
+const ALERT_WINDOW_DAYS = clamp(parseInt(process.env.ALERT_WINDOW_DAYS) || 3, 1, 30);
 const alerted = new Set();
 const alertState = { sent: 0, last_run: null, last_sent: null, last_error: null };
 function tgSend(text) {
@@ -1148,7 +1769,7 @@ function tgSend(text) {
         const rq = https.request({ hostname: 'api.telegram.org', path: `/bot${ALERT_BOT}/sendMessage`, method: 'POST', timeout: 8000,
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } }, (r) => {
             let d = '';
-            r.on('data', c => { if (d.length < 20000) d += c; });
+            r.on('data', (c) => { if (d.length < 20000) d += c; });
             r.on('end', () => { let j = {}; try { j = JSON.parse(d); } catch (_) {} resolve(j.ok ? { ok: true } : { ok: false, error: j.description || ('HTTP ' + r.statusCode) }); });
         });
         rq.on('timeout', () => rq.destroy(new Error('timeout')));
@@ -1164,19 +1785,19 @@ async function stuckFtRows(minutes, days, limit) {
          WHERE ref_no IS NULL AND v2_code IS NOT NULL AND created_at < NOW() - ($1 || ' minutes')::interval
            AND created_at > NOW() - ($2 || ' days')::interval AND COALESCE(category,'Transfer') NOT IN ('ATM/Card','Airtime','Data','Bill')
          ORDER BY id DESC LIMIT $3`, [String(minutes), String(days), limit || 50]);
-    return r.rows.map(x => ({ ...x, receipt_link: 'https://mbreciept.cbe.com.et/' + x.v2_code }));
+    return r.rows.map((x) => ({ ...x, receipt_link: 'https://mbreciept.cbe.com.et/' + x.v2_code }));
 }
 async function checkStuckFt(force = false) {
     alertState.last_run = new Date().toISOString();
     try {
         const all = await stuckFtRows(ALERT_AFTER_MIN, ALERT_WINDOW_DAYS, 200);
-        const rows = force ? all : all.filter(r => !alerted.has(r.id));
+        const rows = force ? all : all.filter((r) => !alerted.has(r.id));
         if (!rows.length) return { stuck: all.length, alerted_now: 0 };
         const text = `⚠ CBE FT not found (${rows.length}) - ${ALERT_AFTER_MIN}+ min unresolved\n` +
-            rows.slice(0, 10).map(r => `${r.tx_type} ${r.amount} ETB · ${r.sender_name || ''} · ${r.age_min}m · ${r.receipt_link}`).join('\n') +
+            rows.slice(0, 10).map((r) => `${r.tx_type} ${r.amount} ETB · ${r.sender_name || ''} · ${r.age_min}m · ${r.receipt_link}`).join('\n') +
             (rows.length > 10 ? `\n... +${rows.length - 10} more` : '');
         const res = await tgSend(text);
-        if (res.ok) { rows.forEach(r => alerted.add(r.id)); trimMap(alerted, 1000); alertState.sent++; alertState.last_sent = new Date().toISOString(); alertState.last_error = null; }
+        if (res.ok) { rows.forEach((r) => alerted.add(r.id)); trimMap(alerted, 1000); alertState.sent++; alertState.last_sent = new Date().toISOString(); alertState.last_error = null; }
         else alertState.last_error = res.error;
         return { stuck: all.length, alerted_now: res.ok ? rows.length : 0, telegram: res };
     } catch (e) { console.error('ft alert:', e.message); alertState.last_error = e.message; return { error: e.message }; }
@@ -1190,26 +1811,20 @@ const alertRoute = (fn) => async (req, res) => {
     if (!authAdmin(req, res)) return;
     try { return res.json(await fn(req)); } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 };
-const reg = (path, fn, methods) => (methods || ['get']).forEach(m => app[m](path, alertRoute(fn)));
-// GET /api/alerts?token=SECRET&minutes=5&days=3&limit=50  -> CBE rows whose FT is still missing
+const reg = (path, fn, methods) => (methods || ['get']).forEach((m) => app[m](path, alertRoute(fn)));
 const listAlerts = async (req) => {
     const rows = await stuckFtRows(clamp(parseInt(req.query.minutes) || 5, 1, 1440), clamp(parseInt(req.query.days) || ALERT_WINDOW_DAYS, 1, 30), clamp(parseInt(req.query.limit) || 50, 1, 200));
     return { status: 'OK', count: rows.length, items: rows };
 };
 reg('/api/alerts', listAlerts);
-reg('/api/admin/ft-alerts', listAlerts);                       // old path kept
-// GET /api/alerts/config -> settings + checker state (token is never shown)
+reg('/api/admin/ft-alerts', listAlerts);
 reg('/api/alerts/config', async () => ({ status: 'OK', telegram_configured: !!(ALERT_BOT && ALERT_CHAT), chat_id: ALERT_CHAT || null,
     alert_after_min: ALERT_AFTER_MIN, check_every_min: ALERT_EVERY_MIN, window_days: ALERT_WINDOW_DAYS,
     allow_amount_match: ALLOW_AMOUNT_MATCH, branch_pdf_configured: getConfiguredSuffixes().length > 0,
-    already_alerted: alerted.size, ...alertState }));
-// GET|POST /api/alerts/test -> sends a test message to Telegram and tells you if it worked
+    wallets_enabled: true, gemini_configured: !!getAiClient(), already_alerted: alerted.size, ...alertState }));
 reg('/api/alerts/test', async () => ({ status: 'OK', telegram: await tgSend('✅ Alert test from verify-server') }), ['get', 'post']);
-// GET|POST /api/alerts/run?force=1 -> run the check now (force=1 re-sends rows already alerted)
 reg('/api/alerts/run', async (req) => ({ status: 'OK', ...(await checkStuckFt(String(req.query.force) === '1')) }), ['get', 'post']);
-// GET|POST /api/alerts/reset -> forget which rows were alerted (they will be alerted again)
 reg('/api/alerts/reset', async () => { const n = alerted.size; alerted.clear(); return { status: 'OK', cleared: n }; }, ['get', 'post']);
-// GET|POST /api/alerts/retry -> reset retry counter of unresolved rows and run the FT resolver again now
 reg('/api/alerts/retry', async () => {
     const r = await pool.query(`UPDATE cbe_transactions SET resolve_attempts = 0
         WHERE ref_no IS NULL AND v2_code IS NOT NULL AND created_at > NOW() - ($1 || ' days')::interval`, [String(ALERT_WINDOW_DAYS)]);
@@ -1223,24 +1838,28 @@ app.get('/api/health', async (req, res) => {
     try {
         const sz = await pool.query('SELECT pg_database_size(current_database()) AS bytes');
         const t = await pool.query(`SELECT relname, reltuples::bigint AS approx_rows FROM pg_class
-            WHERE relname IN ('cbe_transactions','telebirr_transactions','agent_daily_audit')`);
+            WHERE relname IN ('cbe_transactions','telebirr_transactions','wallet_transactions','agent_daily_audit')`);
         return res.json({ status: 'OK', pool: { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount },
-            waiting_verifies: waiting, inflight: inflight.size, db_mb: Math.round(sz.rows[0].bytes / 1048576), tables: t.rows });
+            waiting_verifies: waiting, inflight: inflight.size, db_mb: Math.round(sz.rows[0].bytes / 1048576),
+            wallets_enabled: true, gemini_configured: !!getAiClient(), gemini_sdk: !!loadGenAiSdk(), tables: t.rows });
     } catch (e) { console.error(e); return res.status(500).json({ status: 'Database_Error' }); }
 });
 
 // health check: never touches the database
-app.get('/', (req, res) => res.json({ status: 'ok' }));
+app.get('/', (_req, res) => res.json({ status: 'ok', wallets: ['CBEBirr', 'eBirr-KAAFI', 'eBirr-COOPay', 'M-Pesa'], ai: !!getAiClient() }));
 
 if (require.main === module) {
     const PORT = process.env.PORT || 3000;
     ensureSchema()
         .then(() => pool.query("UPDATE cbe_transactions SET resolve_attempts=0 WHERE ref_no IS NULL AND created_at > NOW() - INTERVAL '3 days'").catch(() => {}))
-        .then(() => app.listen(PORT, () => { console.log(`Gateway on port ${PORT}`); scheduleResolve(5000); startFtAlerts(); }))
+        .then(() => app.listen(PORT, () => { console.log(`Unified Verify Gateway on port ${PORT}`); scheduleResolve(5000); startFtAlerts(); }))
         .catch((e) => { console.error('Startup schema error:', e); process.exit(1); });
 }
+
 module.exports = {
     app, pool, classify, extractAmount, extractBalance, extractTelebirrRef, extractParty, detectCategory,
     extractV2Code, extractDirectFt, extractRecipientAccount, extractOwnAccountLast4, parseFtDateInfo,
-    parseVerifyInput, scoreName, lev, resolveAndBindPendingFt, claimPendingByFt, locate, tryDeposit
+    parseVerifyInput, scoreName, lev, resolveAndBindPendingFt, claimPendingByFt, locate, tryDeposit,
+    // wallets & AI exports
+    WALLETS, parseWalletSms, refFrom, ensureWalletSchema, resolveAiModel
 };
